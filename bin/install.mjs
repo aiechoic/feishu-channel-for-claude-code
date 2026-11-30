@@ -1,21 +1,20 @@
 #!/usr/bin/env node
 /**
- * 装 team-claude 命令：node bin/install.mjs [--config <配置文件>] [--dir <目录>] [--force]
+ * 装 team-claude 命令：node bin/install.mjs [--dir <目录>] [--force]
  *
  * Linux / macOS：写 /usr/local/bin/team-claude；那里不可写时退到 ~/.local/bin。
  * Windows：写 team-claude.cmd（cmd、PowerShell 用）和 team-claude（Git Bash 用）到 npm 全局 bin 目录（见 src/npm-prefix.mjs）。
  * --dir 指定装到哪个目录。装的是一行转发到本仓库 bin/start.mjs 的小脚本，重复跑就是覆盖成指向当前这份仓库。
  * 目标位置已有一个不是本命令装的 team-claude 时不覆盖，除非带 --force。
  *
- * 配置文件：--config，否则装的那一刻环境里的 FEISHU_CHANNEL_CONFIG，都没有就不写。
- * 写进脚本的排在运行时的环境变量和工作目录里的 .feishu-channel/config.json 后面，顺序见 start.mjs。
- * 指定的配置文件不存在就不装。
+ * 启动器是全机器（全系统用户）共用的，不写死配置：同一个用户下有好几个会话，各自在工作目录放 .feishu-channel/config.json，
+ * 运行时按 start.mjs 的顺序找。带 --config 时报错不装；装的那一刻环境里的 FEISHU_CHANNEL_CONFIG 也不写进去。
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { HERE } from '../src/common.mjs'
-import { defaultConfigFile, INSTALLED_CONFIG_ENV } from '../src/claude-launch.mjs'
+import { defaultConfigFile } from '../src/claude-launch.mjs'
 import { npmGlobalPrefix } from '../src/npm-prefix.mjs'
 
 const MARK = 'team-claude: feishu-channel-for-claude-code'
@@ -35,18 +34,16 @@ function option(name) {
   return v
 }
 const dirArg = option('--dir')
-const cfgArg = option('--config') ?? process.env.FEISHU_CHANNEL_CONFIG ?? null
-const cfg = cfgArg && resolve(cfgArg)
-if (cfg && !existsSync(cfg)) {
-  console.error(`配置文件 ${cfg} 不存在（来自 ${option('--config') ? '--config' : '环境变量 FEISHU_CHANNEL_CONFIG'}），没有装。`)
+if (argv.includes('--config')) {
+  console.error('team-claude 是这台机器上所有会话共用的，不写死配置，没有装。每个工作目录放自己的 .feishu-channel/config.json；要临时指定，启动时设环境变量 FEISHU_CHANNEL_CONFIG。')
   process.exit(1)
 }
 
 // sh：单引号里原样，单引号本身写成 '\''；cmd：% 写成 %%，路径里不会有双引号（Windows 文件名不许）
 const shq = p => `'${p.replaceAll("'", "'\\''")}'`
 const cmdq = p => p.replaceAll('%', '%%')
-const sh = `#!/bin/sh\n# ${MARK}\n${cfg ? `${INSTALLED_CONFIG_ENV}=${shq(cfg)} ` : ''}exec node ${shq(START)} "$@"\n`
-const cmd = `@echo off\r\nrem ${MARK}\r\nsetlocal\r\n${cfg ? `set "${INSTALLED_CONFIG_ENV}=${cmdq(cfg)}"\r\n` : ''}node "${cmdq(START)}" %*\r\n`
+const sh = `#!/bin/sh\n# ${MARK}\nexec node ${shq(START)} "$@"\n`
+const cmd = `@echo off\r\nrem ${MARK}\r\nsetlocal\r\nnode "${cmdq(START)}" %*\r\n`
 const files = isWin ? [['team-claude.cmd', cmd], ['team-claude', sh]] : [['team-claude', sh]]
 
 /** 往 dir 里写；目录不可写返回 false，其他错误照抛 */
@@ -87,7 +84,8 @@ if (!dir) {
   process.exit(1)
 }
 for (const [name] of files) console.log(`已装 ${join(dir, name)} → ${START}`)
-console.log(`配置：${cfg ?? `不写（运行时按环境变量 FEISHU_CHANNEL_CONFIG → 工作目录的 .feishu-channel/config.json → ${defaultConfigFile()} 找）`}`)
+console.log(`配置：不写进启动器，运行时按环境变量 FEISHU_CHANNEL_CONFIG → 工作目录往上的 .feishu-channel/config.json → ${defaultConfigFile()} 找`)
+if (process.env.FEISHU_CHANNEL_CONFIG) console.log(`现在环境里的 FEISHU_CHANNEL_CONFIG（${process.env.FEISHU_CHANNEL_CONFIG}）只管设了它的终端，没有写进启动器。`)
 if (dir !== candidates[0]) console.log(`${candidates[0]} 不可写，装到了 ${dir}。`)
 
 const norm = p => resolve(p).replace(/[\\/]+$/, '').toLowerCase()

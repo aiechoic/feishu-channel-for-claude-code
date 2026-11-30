@@ -86,9 +86,9 @@ Same steps in PowerShell (`copy` instead of `cp`, `bin\setup.mjs`). Differences:
 | `team-claude --new` | Always start a new session |
 | `team-claude <args>` | Passed to `claude`; `--continue` is not added when you pass `-c`, `-r`, `--resume`, `--session-id` or `--fork-session` |
 
-Config lookup order: `FEISHU_CHANNEL_CONFIG`, then `.feishu-channel/config.json` in the current directory or any parent, then the path given to `install --config`, then `~/.config/feishu-channel/config.json`. It prints which one it used. Missing or stale `mcp.json` / `settings.json` next to the config are regenerated. Then it starts `claude` with `--mcp-config`, `--settings` and `--dangerously-load-development-channels server:<feishu|wecom>` and returns its exit code.
+Config lookup order: `FEISHU_CHANNEL_CONFIG`, then `.feishu-channel/config.json` in the current directory or any parent, then `~/.config/feishu-channel/config.json`. It prints one line with the config file, how it was found (environment variable, working directory, default) and the bot (`name` and `appId` / `botId`), so a wrong config is easy to spot. Missing or stale `mcp.json` / `settings.json` next to the config are regenerated. Then it starts `claude` with `--mcp-config`, `--settings` and `--dangerously-load-development-channels server:<feishu|wecom>` and returns its exit code.
 
-Install location: `/usr/local/bin` (or `~/.local/bin`) on Linux / macOS; the npm global bin directory on Windows (`team-claude.cmd` and a Git Bash script). `--dir` picks a directory; an existing `team-claude` from elsewhere is not overwritten without `--force`. For several bots under one OS user, skip `--config` and keep each config in its working directory's `.feishu-channel/` (add it to `.gitignore`).
+Install location: `/usr/local/bin` (or `~/.local/bin`) on Linux / macOS; the npm global bin directory on Windows (`team-claude.cmd` and a Git Bash script). `--dir` picks a directory; an existing `team-claude` from elsewhere is not overwritten without `--force`. The launcher is shared by every session of the OS user, so it never holds a config: `--config` is rejected, and `FEISHU_CHANNEL_CONFIG` at install time is not written into it. Keep each bot's config in its working directory's `.feishu-channel/` (add it to `.gitignore`), or set `FEISHU_CHANNEL_CONFIG` for one run. A launcher that still has a config written into it is ignored with a hint to reinstall.
 
 ## Configuration
 
@@ -102,6 +102,7 @@ One JSON file per bot. `platform` selects the IM (`"feishu"` when omitted). An u
 | `allowChats` | | Group ids where every sender is trusted |
 | `observe` | off | Also deliver messages from untrusted senders, marked `trust="external"`. `true` = every chat the bot is in; `{ "chats": [...], "dms": true }` narrows it |
 | `statusChat` | | Default chat for schedules (and the status card on Feishu). Without it, `schedule_add` needs a `chat_id` |
+| `name` | | The bot's display name, printed by `team-claude` at startup |
 | `names` | | Sender id → display name |
 | `withConfigs` | | Other configs to load into the same session, e.g. `["wecom.json"]`. See [One session, two channels](#one-session-two-channels) |
 | `rateLimit` | platform defaults | Override send limits: `{ perMinute, perHour, appPerMinute, appPerHour, uploadPerMinute, uploadPerHour, maxWaitSec }`. See [Rate limits](#rate-limits) |

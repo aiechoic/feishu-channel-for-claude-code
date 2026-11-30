@@ -326,114 +326,95 @@ function runInstalled(t, dir, args, extraEnv = {}) {
 
 const install = (t, args, extraEnv = {}) => spawnSync(process.execPath, [INSTALL, ...args], { env: { ...t.env, ...extraEnv }, encoding: 'utf8' })
 
-test('install --config：路径写进 sh / cmd，裸跑就用它；运行时的 FEISHU_CHANNEL_CONFIG、工作目录的配置排在它前面', () => {
-  const t = sandbox()
-  try {
-    const cfg = t.writeConfig(join(t.root, "it's cfg", 'config.json'))
-    const other = t.writeConfig(join(t.root, 'other', 'config.json'))
-    const dir = join(t.root, 'install dir')
-    const r = install(t, ['--dir', dir, '--config', cfg])
-    assert.equal(r.status, 0, r.stderr)
-    assert.ok(r.stdout.includes(`配置：${cfg}`), r.stdout)
-
-    const sh = readFileSync(join(dir, 'team-claude'), 'utf8')
-    assert.ok(sh.includes(`TEAM_CLAUDE_INSTALLED_CONFIG='${cfg.replaceAll("'", "'\\''")}' exec node`), sh)
-    if (isWin) {
-      const cmd = readFileSync(join(dir, 'team-claude.cmd'), 'utf8')
-      assert.ok(cmd.includes(`set "TEAM_CLAUDE_INSTALLED_CONFIG=${cfg}"`), cmd)
-      assert.match(cmd, /setlocal/, '变量不漏到调用它的 cmd 会话里')
-    }
-
-    let run = runInstalled(t, dir, ['--model', 'x'])
-    assert.equal(run.status, 0, run.stderr)
-    assert.equal(run.called.args[1], join(dirname(cfg), 'mcp.json'))
-    assert.ok(run.stderr.includes(`配置：${cfg}（来源：安装时指定）`), run.stderr)
-
-    run = runInstalled(t, dir, [], { FEISHU_CHANNEL_CONFIG: other })
-    assert.equal(run.status, 0, run.stderr)
-    assert.equal(run.called.args[1], join(dirname(other), 'mcp.json'))
-    assert.match(run.stderr, /来源：环境变量/)
-
-    const wd = t.writeConfig(join(t.cwd, '.feishu-channel', 'config.json'))
-    run = runInstalled(t, dir, [])
-    assert.equal(run.status, 0, run.stderr)
-    assert.equal(run.called.args[1], join(dirname(wd), 'mcp.json'))
-    assert.match(run.stderr, /来源：工作目录/)
-
-    rmSync(dirname(wd), { recursive: true })
-    rmSync(cfg)
-    run = runInstalled(t, dir, [])
-    assert.equal(run.status, 1)
-    assert.match(run.stderr, /来源：安装时指定/)
-    assert.match(run.stderr, /install\.mjs --config/)
-  } finally {
-    t.done()
-  }
-})
-
-test('install：不带 --config 时取装的那一刻的 FEISHU_CHANNEL_CONFIG；都没有就不写变量', () => {
+test('install：带 --config 报错不装；装出的启动器不写配置，装的那一刻的 FEISHU_CHANNEL_CONFIG 也不写', () => {
   const t = sandbox()
   try {
     const cfg = t.writeConfig(join(t.root, 'env cfg', 'config.json'))
     const dir = join(t.root, 'install dir')
-    let r = install(t, ['--dir', dir], { FEISHU_CHANNEL_CONFIG: cfg })
-    assert.equal(r.status, 0, r.stderr)
-    assert.ok(r.stdout.includes(`配置：${cfg}`), r.stdout)
-    assert.ok(readFileSync(join(dir, isWin ? 'team-claude.cmd' : 'team-claude'), 'utf8').includes(cfg))
+    let r = install(t, ['--dir', dir, '--config', cfg])
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, /不写死配置.*\.feishu-channel\/config\.json.*FEISHU_CHANNEL_CONFIG/)
+    assert.ok(!existsSync(dir), '什么都不写')
 
-    r = install(t, ['--dir', dir])
+    r = install(t, ['--dir', dir], { FEISHU_CHANNEL_CONFIG: cfg })
     assert.equal(r.status, 0, r.stderr)
-    assert.match(r.stdout, /配置：不写/)
+    assert.match(r.stdout, /配置：不写进启动器/)
+    assert.match(r.stdout, /没有写进启动器/)
     for (const name of isWin ? ['team-claude.cmd', 'team-claude'] : ['team-claude']) {
-      assert.doesNotMatch(readFileSync(join(dir, name), 'utf8'), /CONFIG/, name)
+      const body = readFileSync(join(dir, name), 'utf8')
+      assert.doesNotMatch(body, /CONFIG/, name)
+      assert.ok(!body.includes(cfg), name)
     }
+    if (isWin) assert.match(readFileSync(join(dir, 'team-claude.cmd'), 'utf8'), /setlocal/)
   } finally {
     t.done()
   }
 })
 
-test('install：配置文件不存在就拒装，什么都不写', () => {
+test('装好的 team-claude：没有本地配置时落到默认位置；工作目录、环境变量的排在前面；启动那一行写出来源和机器人', () => {
   const t = sandbox()
   try {
     const dir = join(t.root, 'install dir')
-    let r = install(t, ['--dir', dir, '--config', join(t.root, 'nope.json')])
-    assert.equal(r.status, 1)
-    assert.match(r.stderr, /不存在（来自 --config）/)
-    assert.ok(!existsSync(dir))
+    assert.equal(install(t, ['--dir', dir]).status, 0)
+    const home = defaultCfg(t.home)
+    mkdirSync(dirname(home), { recursive: true })
+    writeFileSync(home, JSON.stringify({ appId: 'cli_home', name: '默认机器人', allow: ['ou_x'] }))
 
-    r = install(t, ['--dir', dir], { FEISHU_CHANNEL_CONFIG: join(t.root, 'nope.json') })
-    assert.equal(r.status, 1)
-    assert.match(r.stderr, /不存在（来自 环境变量 FEISHU_CHANNEL_CONFIG）/)
-    assert.ok(!existsSync(dir))
+    let run = runInstalled(t, dir, ['--model', 'x'])
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(run.called.args[1], join(dirname(home), 'mcp.json'))
+    assert.ok(run.stderr.includes(`配置：${home}（来源：默认位置），飞书机器人 默认机器人 appId=cli_home`), run.stderr)
 
-    r = install(t, ['--dir', dir, '--config'])
-    assert.equal(r.status, 1)
-    assert.match(r.stderr, /--config 后面要跟路径/)
+    const wd = join(t.cwd, '.feishu-channel', 'config.json')
+    mkdirSync(dirname(wd), { recursive: true })
+    writeFileSync(wd, JSON.stringify({ appId: 'cli_wd', allow: ['ou_x'] }))
+    run = runInstalled(t, dir, [])
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(run.called.args[1], join(dirname(wd), 'mcp.json'))
+    assert.ok(run.stderr.includes(`配置：${wd}（来源：工作目录），飞书机器人 appId=cli_wd`), run.stderr)
+
+    const other = t.writeConfig(join(t.root, 'other', 'config.json'))
+    run = runInstalled(t, dir, [], { FEISHU_CHANNEL_CONFIG: other })
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(run.called.args[1], join(dirname(other), 'mcp.json'))
+    assert.ok(run.stderr.includes(`配置：${other}（来源：环境变量 FEISHU_CHANNEL_CONFIG），飞书机器人 appId=cli_test`), run.stderr)
   } finally {
     t.done()
   }
 })
 
-test('配置查找顺序：环境变量 → 工作目录往上的 .feishu-channel/config.json → 安装时指定 → 默认', () => {
+test('启动器里写死了配置时不用它，提示重装，按工作目录 / 默认找', () => {
+  const t = sandbox()
+  try {
+    const pinned = t.writeConfig(join(t.root, 'pinned', 'config.json'))
+    const r = t.run([], { TEAM_CLAUDE_INSTALLED_CONFIG: pinned })
+    assert.equal(r.status, 1, '默认位置也没有配置')
+    assert.ok(r.stderr.includes(`启动器里写死了配置 ${pinned}，没有用它：重跑 node bin/install.mjs`), r.stderr)
+    assert.match(r.stderr, /来源：默认位置/)
+  } finally {
+    t.done()
+  }
+})
+
+test('配置查找顺序：环境变量 → 工作目录往上的 .feishu-channel/config.json → 默认', () => {
   const t = sandbox()
   try {
     const sub = join(t.cwd, 'a', 'b')
     mkdirSync(sub, { recursive: true })
     const env = t.writeConfig(join(t.root, 'env', 'config.json'))
     const wd = t.writeConfig(join(t.cwd, '.feishu-channel', 'config.json'))
-    const inst = t.writeConfig(join(t.root, 'inst', 'config.json'))
+    const pinned = t.writeConfig(join(t.root, 'pinned', 'config.json'))
     const at = (cwd, e) => resolveConfig(cwd, e)
 
-    assert.deepEqual(at(sub, { FEISHU_CHANNEL_CONFIG: env, TEAM_CLAUDE_INSTALLED_CONFIG: inst }), { file: env, source: 'env' })
-    assert.deepEqual(at(sub, { TEAM_CLAUDE_INSTALLED_CONFIG: inst }), { file: wd, source: 'workdir' }, '子目录里往上找到')
-    assert.deepEqual(at(t.root, { TEAM_CLAUDE_INSTALLED_CONFIG: inst }), { file: inst, source: 'installed' })
-    assert.equal(at(t.root, {}).source, 'default')
+    assert.deepEqual(at(sub, { FEISHU_CHANNEL_CONFIG: env }), { file: env, source: 'env' })
+    assert.deepEqual(at(sub, { TEAM_CLAUDE_INSTALLED_CONFIG: pinned }), { file: wd, source: 'workdir' }, '子目录里往上找到')
+    assert.equal(at(t.root, { TEAM_CLAUDE_INSTALLED_CONFIG: pinned }).source, 'default', '启动器里写死的不认')
     assert.equal(at(sub, { FEISHU_CHANNEL_CONFIG: 'rel/c.json' }).file, join(sub, 'rel', 'c.json'), '相对路径按当前目录算')
 
     // 真跑：子目录里起，用工作目录那份，并打出来源
     const r = spawnSync(process.execPath, [START], { cwd: sub, env: { ...t.env, FAKE_OUT: join(t.root, 'claude-called.json') }, encoding: 'utf8' })
     assert.equal(r.status, 0, r.stderr)
-    assert.ok(r.stderr.includes(`配置：${wd}（来源：工作目录）`), r.stderr)
+    assert.ok(r.stderr.includes(`配置：${wd}（来源：工作目录），飞书机器人 appId=cli_test`), r.stderr)
     assert.equal(JSON.parse(readFileSync(join(t.root, 'claude-called.json'), 'utf8')).args[1], join(dirname(wd), 'mcp.json'))
   } finally {
     t.done()
