@@ -22,6 +22,12 @@ export function install(ctx) {
     if (m.t === 'hook') ctx.onHook(m)
     else if (m.t === 'ack') ctx.onAck(m.pushId)
     else if (m.t === 'hello') {
+      const old = rt.bridge
+      if (old && old.sock !== sock && !old.sock.destroyed) {
+        // 新会话接管：告诉旧的那个它不再收消息（Codex 接收端据此退出，Claude 的桥只留着调工具、不重新抢）。旧连接不关，工具还能用。
+        write(old.sock, { t: 'replaced', by: m.claudePid })
+        log(`桥被接管：claude ${old.claudePid} → ${m.claudePid}`)
+      }
       rt.bridge = { sock, claudePid: m.claudePid, bridgePid: m.bridgePid }
       log(`桥已连上：claude ${m.claudePid}`)
       setTimeout(ctx.kickNotice, 0)

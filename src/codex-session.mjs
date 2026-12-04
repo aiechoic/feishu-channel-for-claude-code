@@ -41,10 +41,18 @@ export class CodexSession extends EventEmitter {
       if (this.stopped) { this.interrupt().catch(e => this.emit('failure', e)); return }
       this.hook('UserPromptSubmit')
     } else if (method === 'turn/completed') {
+      if (this.waitingApproval) { this.waitingApproval = false; this.emit('approval', false) }
       this.emit('turn-finished', p.turn)
       this.turnId = null
       this.stopped = false
       this.hook('Stop')
+    } else if (method === 'thread/status/changed') {
+      // 等审批由终端处理；这里只把状态报给 daemon（日志、状态卡片），不代批。
+      const waiting = Boolean(p.status?.activeFlags?.includes('waitingOnApproval'))
+      if (waiting === Boolean(this.waitingApproval)) return
+      this.waitingApproval = waiting
+      this.emit('approval', waiting)
+      this.hook('Approval', { waiting })
     } else if (method === 'item/started' || method === 'item/completed') {
       const item = p.item
       if (!['commandExecution', 'mcpToolCall', 'fileChange', 'dynamicToolCall'].includes(item?.type)) return

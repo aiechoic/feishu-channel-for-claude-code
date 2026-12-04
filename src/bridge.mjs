@@ -30,6 +30,7 @@ const TOOLS_TIMEOUT = Number(process.env.FEISHU_BRIDGE_TOOLS_TIMEOUT_MS) || 3000
 /** 客户端来取工具列表时最多等常驻进程连上多久，过了先给旧版那 5 个，连上后列表有变再通知 */
 const FIRST_LIST_WAIT = 5000
 const toolsOnly = process.env.FEISHU_CODEX_TOOLS_ONLY === '1'
+let replaced = false // 被别的会话接管后，重连也不再发 hello 抢回来
 
 const mcp = new Server(
   { name: PLATFORM.name, version: '0.1.0' },
@@ -71,7 +72,7 @@ function dial() {
   const c = connect(sock)
   c.on('connect', () => {
     link = c
-    if (!toolsOnly) c.write(`${JSON.stringify({ t: 'hello', claudePid: process.ppid, bridgePid: process.pid })}\n`)
+    if (!toolsOnly && !replaced) c.write(`${JSON.stringify({ t: 'hello', claudePid: process.ppid, bridgePid: process.pid })}\n`)
     ready = refreshTools(c)
   })
   // readline 会把 socket 的错误转抛到自己身上，常驻进程还没起来时连接必然失败
@@ -80,6 +81,10 @@ function dial() {
     if (m.t === 'push') {
       await mcp.notification({ method: 'notifications/claude/channel', params: { content: m.content, meta: m.meta } })
       c.write(`${JSON.stringify({ t: 'ack', pushId: m.pushId })}\n`)
+    } else if (m.t === 'replaced') {
+      replaced = true
+      // 别的会话接管了这个机器人：不再收消息，连接留着调工具，不重新发 hello 抢回来
+      process.stderr.write(`飞书 channel：已被另一会话（claude ${m.by}）接管，本会话不再收消息；工具仍可用\n`)
     } else if (m.t === 'reply-result' || m.t === 'tools-result' || m.t === 'call-result') {
       waiting.get(m.id)?.(m)
       waiting.delete(m.id)

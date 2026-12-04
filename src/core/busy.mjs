@@ -25,6 +25,7 @@ export function install(ctx) {
     rt.plainInjected = 0
     S.inflight = {}
     rt.tool = ''
+    rt.approval = false
     if (S.busy) {
       S.busy = false
       S.since = Date.now()
@@ -88,6 +89,13 @@ export function install(ctx) {
         break
       case 'Stop':
         setIdle(h.event, true)
+        break
+      case 'Approval': // Codex 接收端报的：这一轮在等终端里批准，状态卡片标出来
+        if (h.waiting) setBusy(h.event)
+        if (rt.approval === Boolean(h.waiting)) break
+        rt.approval = Boolean(h.waiting)
+        log(rt.approval ? '等审批：会话在等终端里批准或拒绝' : '审批已处理')
+        ctx.refreshCard()
         break
     }
     if (resumed) ctx.deliver()

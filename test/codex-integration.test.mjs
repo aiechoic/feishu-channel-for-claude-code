@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { connect } from 'node:net'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
@@ -8,16 +9,18 @@ import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { paths } from '../src/common.mjs'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 async function until(fn, attempts = 200) {
   for (let i = 0; i < attempts; i++) { if (fn()) return; await sleep(50) }
   assert.fail('integration timeout')
 }
-test('owned Codex + real daemon + tools-only MCP: whitelist, busy steer, stop, recall, schedule and resume', async () => {
+test('owned Codex + real daemon + tools-only MCP: whitelist, busy steer, stop, recall, schedule, approval, resume and takeover', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'feishu-codex-'))
   const cfgFile = join(dir, 'config.json')
-  const cfg = { appId: 'cli_example', appSecret: 'test', allow: ['ou_ok'], stateDir: dir, statusChat: 'oc_group', sweepSec: 0, recallPollSec: 0, scheduleTickSec: 0.05, cardDebounceSec: 0.05, codex: { command: process.execPath, args: [join(root, 'test/fake-codex.mjs')], cwd: dir } }
+  const cfg = { appId: 'cli_example', appSecret: 'test', allow: ['ou_ok'], stateDir: dir, statusChat: 'oc_group', sweepSec: 0, recallPollSec: 0, scheduleTickSec: 0.05, cardDebounceSec: 0.05, name: 'worker-x',
+    codex: { command: process.execPath, args: [join(root, 'test/fake-codex.mjs')], cwd: dir, approvalPolicy: 'never', sandbox: 'workspace-write', networkAccess: true } }
   writeFileSync(cfgFile, JSON.stringify(cfg))
   writeFileSync(join(dir, 'messages.json'), '[]')
   writeFileSync(join(dir, 'cli_example-seen.txt'), 'om_old')
@@ -57,6 +60,15 @@ test('owned Codex + real daemon + tools-only MCP: whitelist, busy steer, stop, r
     let errors = ''
     receiver.stderr.on('data', d => { errors += d })
     await until(() => read('cli_example.log').includes('桥已连上'))
+    // 新 thread：带上配置的审批 / 沙盒 / 网络，并立即起名落盘（终端 resume 才找得到）
+    const startCall = calls().find(m => m.method === 'thread/start')
+    assert.equal(startCall.params.approvalPolicy, 'never')
+    assert.equal(startCall.params.sandbox, 'workspace-write')
+    assert.deepEqual(startCall.params.config.sandbox_workspace_write, { network_access: true })
+    assert.ok(startCall.params.config.mcp_servers.feishu, '工具 MCP 配置仍在')
+    const methods = calls().map(m => m.method)
+    assert.ok(methods.indexOf('thread/name/set') > methods.indexOf('thread/start'), methods.join(' '))
+    assert.deepEqual(calls().find(m => m.method === 'thread/name/set').params, { threadId: 'thread_example', name: '飞书 · worker-x' })
     const transport = new StdioClientTransport({ command: process.execPath, args: [join(root, 'src/bridge.mjs')], env: { ...env, FEISHU_CODEX_TOOLS_ONLY: '1' } })
     client = new Client({ name: 'test', version: '1' })
     await client.connect(transport)
@@ -100,11 +112,33 @@ test('owned Codex + real daemon + tools-only MCP: whitelist, busy steer, stop, r
     assert.ok(!schedule.isError)
     await until(() => calls().some(m => JSON.stringify(m.params.input ?? []).includes('scheduled wake')))
     assert.equal(calls().find(m => JSON.stringify(m.params.input ?? []).includes('scheduled wake')).method, 'turn/start')
+    // 等审批：thread/status/changed 带 waitingOnApproval → daemon 日志和状态卡片标出来，批完撤掉
+    add('om_approval', '这步要审批')
+    await until(() => read('cli_example.log').includes('等审批：'))
+    await until(() => read('card.txt').includes('等审批'))
+    await until(() => read('cli_example.log').includes('审批已处理'))
     await stop(receiver)
     receiver = start()
     receiver.stderr.on('data', d => { errors += d })
     await until(() => calls().some(m => m.method === 'thread/resume'))
+    const resumeCall = calls().find(m => m.method === 'thread/resume')
+    assert.equal(resumeCall.params.approvalPolicy, 'never', '重连时也带上审批配置')
+    assert.equal(resumeCall.params.threadId, 'thread_example')
     assert.equal(errors, '')
+    // 另一会话（比如重开的 Claude Code）发 hello 接管：接收端收到 replaced 退出，不抢回来
+    await until(() => (read('cli_example.log').match(/桥已连上/g) ?? []).length >= 2)
+    let out = ''
+    receiver.stdout.on('data', d => { out += d })
+    const exited = new Promise(ok => receiver.once('exit', ok))
+    const other = connect(paths(cfg).sock)
+    other.on('error', () => {})
+    await new Promise(ok => other.once('connect', ok))
+    other.write(`${JSON.stringify({ t: 'hello', claudePid: 424242, bridgePid: 424243 })}\n`)
+    assert.equal(await exited, 0)
+    assert.match(out, /被另一会话接管/)
+    await until(() => read('cli_example.log').includes('桥被接管：claude'))
+    assert.match(read('cli_example.log'), /桥已连上：claude 424242/)
+    other.destroy()
     const rows = owned()
     for (const script of ['codex.mjs', 'bridge.mjs']) {
       const parents = rows.filter(row => row.pid && basename(row.script) === script).map(row => row.pid)

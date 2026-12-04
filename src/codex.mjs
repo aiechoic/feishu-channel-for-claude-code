@@ -66,12 +66,22 @@ const options = {
   cwd: resolve(cfg.codex?.cwd ?? process.cwd()),
   config: { mcp_servers: { feishu: { command: process.execPath, args: [join(HERE, 'bridge.mjs')], env: { FEISHU_CHANNEL_CONFIG: resolve(configFile()), FEISHU_CODEX_TOOLS_ONLY: '1' } } } },
 }
-// 模型与审批权限默认沿用会话，仅接受操作者的显式配置。
+// 模型与审批权限默认沿用 Codex 的设置，仅接受操作者的显式配置（approvalPolicy、sandbox、networkAccess 见 README）。
 if (cfg.codex?.model) options.model = cfg.codex.model
+const permissions = {}
+if (cfg.codex?.approvalPolicy) permissions.approvalPolicy = cfg.codex.approvalPolicy
+if (cfg.codex?.sandbox) permissions.sandbox = cfg.codex.sandbox
+if (typeof cfg.codex?.networkAccess === 'boolean') {
+  options.config.sandbox_workspace_write = { network_access: cfg.codex.networkAccess }
+  permissions.config = { sandbox_workspace_write: options.config.sandbox_workspace_write }
+}
 const attached = cfg.codex?.threadId
 const { thread } = await rpc.request(attached || saved.threadId ? 'thread/resume' : 'thread/start', attached
-  ? { threadId: attached, excludeTurns: false }
-  : { ...options, ...(saved.threadId ? { threadId: saved.threadId } : {}) })
+  ? { threadId: attached, excludeTurns: false, ...permissions }
+  : { ...permissions, ...options, ...(saved.threadId ? { threadId: saved.threadId } : {}) })
+// 新 thread 在第一轮之前不落盘，别的连接（team-codex 打开的终端）resume 会报 no rollout found；
+// 起个名字就落盘，不用跑模型。只给接收端自己建的 thread 起名，接上的现有会话不改名。
+if (!attached && !thread.name) await rpc.request('thread/name/set', { threadId: thread.id, name: `飞书 · ${cfg.name ?? cfg.appId}` })
 let commandRoot = rpc.child.pid
 if ((rpcArgs ?? ['app-server', 'proxy']).includes('proxy')) {
   const daemonFile = join(process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'app-server-daemon', 'daemon.pid')
@@ -98,6 +108,8 @@ session.on('deferred', key => {
 })
 session.on('failure', e => { console.error(e.message); exit(1) })
 session.on('hook', h => accepting ? bufferedHooks.push(h) : send(h))
+session.on('approval', waiting => console.log(waiting ? 'Codex 等审批：请在 Codex 终端里批准或拒绝' : 'Codex 审批已处理'))
+session.waitingApproval = Boolean(thread.status?.activeFlags?.includes('waitingOnApproval'))
 persist()
 console.log(`Codex thread ${thread.id}; state ${sessionFile}`)
 function dial() {
@@ -109,10 +121,17 @@ function dial() {
     link = c
     send({ t: 'hello', claudePid: rpc.child.pid, bridgePid: process.pid })
     if (session.turnId) send({ t: 'hook', event: 'UserPromptSubmit' })
+    if (session.waitingApproval) send({ t: 'hook', event: 'Approval', waiting: true })
   })
   createInterface({ input: c }).on('error', () => {}).on('line', async line => {
     try {
       const m = JSON.parse(line)
+      if (m.t === 'replaced') {
+        // 别的会话（比如重开的 Claude Code）接管了这个机器人的桥：退出，不抢回来；team-codex --status 随即显示离线。
+        console.log(`飞书桥被另一会话接管（claude ${m.by}），接收端退出；要切回 Codex 先关那个会话，再打 team-codex`)
+        exit(0)
+        return
+      }
       if (m.t !== 'push') return
       const previousTurn = session.turnId
       await session.accept(m)

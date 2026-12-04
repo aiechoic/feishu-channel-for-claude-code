@@ -31,6 +31,7 @@ export function install(ctx) {
     const state = offline ? '离线' : S.busy ? '忙' : '闲'
     const lines = [`**状态**：${state}（${hhmm(S.since)} 起）`, `**排队**：${S.queue.length} 条`]
     if (S.busy && rt.tool) lines.splice(1, 0, `**当前工具**：${rt.tool}`)
+    if (S.busy && rt.approval) lines.splice(1, 0, '**等审批**：在会话终端里批准或拒绝')
     const upcoming = ctx.nextSchedule()
     ctx.warnings.forEach(w => lines.push(`**提示**：${w}`))
     for (const [chat, u] of Object.entries(S.unread ?? {})) lines.push(`**未读**：${u.name || chat} 还有 ${u.items.length} 条`)

@@ -23,7 +23,12 @@ createInterface({ input: process.stdin }).on('line', line => {
     send({ id: m.id, error: { code: -32600, message: 'cannot steer a compact turn' } })
     return
   }
-  if (m.method === 'thread/start' || m.method === 'thread/resume') result = { thread: { id: 'thread_example' } }
+  if (m.method === 'thread/start' || m.method === 'thread/resume') result = { thread: { id: 'thread_example', name: null } }
+  // 投递内容带「审批」时模拟这一轮先等审批、再被批准
+  if ((m.method === 'turn/start' || m.method === 'turn/steer') && JSON.stringify(m.params.input).includes('审批')) {
+    setTimeout(() => notify('thread/status/changed', { status: { type: 'active', activeFlags: ['waitingOnApproval'] } }), 100)
+    setTimeout(() => notify('thread/status/changed', { status: { type: 'active', activeFlags: [] } }), 600)
+  }
   if (m.method === 'thread/read' && pagedLogDir) {
     send({ id: m.id, error: { code: -32600, message: 'list_turns is not supported yet' } })
     return

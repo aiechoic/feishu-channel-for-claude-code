@@ -240,3 +240,21 @@ test('matching completion confirms stop even when interrupt RPC later times out'
   assert.equal(s.turnId, null)
   assert.equal(s.listenerCount('turn-finished'), 0)
 })
+
+test('thread/status/changed 的 waitingOnApproval 报成 Approval hook，状态不变不重复报，轮次结束撤掉', () => {
+  const rpc = new FakeRpc()
+  const session = new CodexSession(rpc, 'thread_example')
+  const hooks = [], approvals = []
+  session.on('hook', h => hooks.push(h))
+  session.on('approval', w => approvals.push(w))
+  const status = flags => rpc.emit('notification', { method: 'thread/status/changed', params: { threadId: 'thread_example', status: { type: 'active', activeFlags: flags } } })
+  status(['waitingOnApproval'])
+  status(['waitingOnApproval'])
+  rpc.emit('notification', { method: 'thread/status/changed', params: { threadId: 'other', status: { type: 'idle' } } })
+  status([])
+  status(['waitingOnApproval'])
+  rpc.emit('notification', { method: 'turn/completed', params: { threadId: 'thread_example', turn: { id: 't1' } } })
+  assert.deepEqual(hooks.filter(h => h.event === 'Approval').map(h => h.waiting), [true, false, true])
+  assert.deepEqual(approvals, [true, false, true, false])
+  assert.equal(hooks.at(-1).event, 'Stop')
+})
