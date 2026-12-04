@@ -27,7 +27,7 @@ async function main() {
   const args = process.argv.slice(2)
   if (args.length > 1 || (args.length && !['--headless', '--status', '--help'].includes(args[0]))) throw new Error('usage: team-codex [--headless | --status]')
   if (args.includes('--help')) return console.log('team-codex [--headless | --status]')
-  if (process.platform !== 'linux') throw new Error('This shared-socket launcher requires Linux')
+  if (!['linux', 'win32'].includes(process.platform)) throw new Error('This shared-socket launcher requires Linux or Windows')
   process.env.FEISHU_CHANNEL_CONFIG = resolveConfig().file
   const cfg = readConfig()
   const pathsForBot = paths(cfg)
@@ -40,7 +40,7 @@ async function main() {
   }
   if (status && !status.shared) throw new Error('An independent receiver owns this bot. Stop that receiver before switching.')
   const command = cfg.codex?.command ?? 'codex'
-  const daemon = JSON.parse(execFileSync(command, ['app-server', 'daemon', 'start'], { encoding: 'utf8' }).trim().split('\n').at(-1))
+  const daemon = JSON.parse(execFileSync(command, ['app-server', 'daemon', 'start'], { encoding: 'utf8', windowsHide: true }).trim().split(/\r?\n/).at(-1))
   if (!daemon.socketPath) throw new Error('Missing shared daemon socket')
   if (!status) {
     mkdirSync(pathsForBot.dir, { recursive: true })
@@ -48,7 +48,7 @@ async function main() {
     const fd = openSync(log, 'a', 0o600)
     try {
       const child = spawn(process.execPath, [join(HERE, 'codex.mjs')], {
-        detached: true, stdio: ['ignore', fd, fd], env: { ...process.env, FEISHU_CODEX_SHARED: '1' }
+        detached: true, windowsHide: true, stdio: ['ignore', fd, fd], env: { ...process.env, FEISHU_CODEX_SHARED: '1' }
       })
       await once(child, 'spawn')
       child.unref()
@@ -62,6 +62,7 @@ async function main() {
   if (!status?.shared || !status.threadId) throw new Error('Receiver unavailable. Inspect the bot-specific -codex.log in stateDir.')
   console.log('Feishu receiver thread', status.threadId)
   if (args.includes('--headless')) return
+  // socketPath 是 daemon 自报的路径：Linux 上 /…/app-server-control.sock，Windows 上 C:\…\app-server-control.sock，原样拼在 unix:// 后面。
   const tui = spawn(command, ['resume', '--remote', 'unix://' + daemon.socketPath, status.threadId], { stdio: 'inherit' })
   const [code] = await once(tui, 'exit')
   process.exitCode = code ?? 1

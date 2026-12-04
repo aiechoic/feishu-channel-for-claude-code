@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 装 team-claude 命令：node bin/install.mjs [--dir <目录>] [--force]
+ * 装 team-claude 命令：node bin/install.mjs [--dir <目录>] [--force]；带 --codex 装 team-codex（转发到 bin/team-codex.mjs），位置和写法相同。
  *
  * Linux / macOS：写 /usr/local/bin/team-claude；那里不可写时退到 ~/.local/bin。
  * Windows：写 team-claude.cmd（cmd、PowerShell 用）和 team-claude（Git Bash 用）到 npm 全局 bin 目录（见 src/npm-prefix.mjs）。
