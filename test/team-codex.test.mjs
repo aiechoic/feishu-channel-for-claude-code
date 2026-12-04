@@ -16,6 +16,7 @@ const TEAM_CODEX = join(ROOT, 'bin', 'team-codex.mjs')
 function setup() {
   const root = mkdtempSync(join(tmpdir(), 'team codex '))
   const state = join(root, 'state')
+  mkdirSync(state, { recursive: true }) // Linux 的状态端点是 stateDir 里的 unix socket，目录要先有
   mkdirSync(join(root, '.feishu-channel'), { recursive: true })
   const cfg = { appId: 'cli_teamcodex' + process.pid, appSecret: 'test', allow: ['ou_ok'], stateDir: state, codex: { command: process.execPath } }
   writeFileSync(join(root, '.feishu-channel', 'config.json'), JSON.stringify(cfg))
