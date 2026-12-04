@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { CodexSession, deliveryKey } from '../src/codex-session.mjs'
-import { channelInput } from '../src/codex-rpc.mjs'
+import { CodexRpc, channelInput } from '../src/codex-rpc.mjs'
 
 class FakeRpc extends EventEmitter {
   calls = []
@@ -17,6 +21,32 @@ class FakeRpc extends EventEmitter {
   }
 }
 const message = (content = 'one') => ({ pushId: 'p1', content, meta: { chat_id: 'oc_example', message_id: 'om_example' } })
+
+for (const alreadyDelivered of [true, false]) {
+  test(alreadyDelivered ? '分页历史第二页确认已投递消息且不重投' : '分页历史第二页找到活动轮次并 steer', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'codex-paged-'))
+    const delivered = message()
+    const incoming = alreadyDelivered ? delivered : message('new delivery')
+    const rpc = new CodexRpc(process.execPath, [
+      fileURLToPath(new URL('./fake-codex.mjs', import.meta.url)), dir, deliveryKey(delivered)
+    ])
+    t.after(() => {
+      rpc.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const session = new CodexSession(rpc, 'thread_example')
+    assert.equal(await session.accept(incoming), deliveryKey(incoming))
+    assert.ok(session.accepted.has(deliveryKey(incoming)))
+
+    const calls = readFileSync(join(dir, 'codex.log'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.deepEqual(calls.map(call => call.method), [
+      'thread/read', 'thread/turns/list', 'thread/turns/list', ...(alreadyDelivered ? [] : ['turn/steer'])
+    ])
+    assert.equal(calls[1].params.cursor, undefined)
+    assert.equal(calls[2].params.cursor, 'older')
+    if (!alreadyDelivered) assert.equal(calls[3].params.expectedTurnId, 'live')
+  })
+}
 
 test('压缩拒绝保留投递，轮次结束后启动一次并去重', async () => {
   const rpc = new FakeRpc(), s = new CodexSession(rpc, 'thread1')

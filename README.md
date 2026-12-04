@@ -279,3 +279,9 @@ No credentials needed: `test/fake-feishu.mjs` replaces Feishu; `test/fake-wecom-
 - One daemon and one session per bot; one `statusChat`.
 - Feishu: event subscriptions cannot be checked automatically; without recall events, recalls are only found by polling within `recallWindowSec`.
 - WeCom: no catch-up, so messages sent while disconnected are lost; voice is not supported.
+
+### Linux shared Codex terminal
+
+Install with `node bin/install.mjs --codex`. Run `team-codex` from a workspace with a channel configuration, or set `FEISHU_CHANNEL_CONFIG` to its absolute path. The launcher starts the local Codex daemon, connects a detached Feishu receiver and opens the terminal on the receiver's thread. Closing the terminal leaves the receiver running. Tool approvals are handled by the attached terminal.
+
+Use `team-codex --headless` to start or reconnect without opening a terminal, including when starting the container. Use `team-codex --status` to query the live receiver socket. Receiver diagnostics are in `stateDir/<appId>-codex.log`. Launch again after a receiver or container restart. An existing independent receiver must exit before switching to shared mode.

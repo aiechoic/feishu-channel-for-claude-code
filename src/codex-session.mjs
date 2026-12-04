@@ -63,13 +63,27 @@ export class CodexSession extends EventEmitter {
         // 压缩拒绝明确表示未接收；等待后重新读取轮次和历史，不能盲重发。
         if (deferred && this.stopped) { await this.waitForTurn(this.turnId); continue }
         // 通知之后轮次可能已结束，投递前重新读取当前状态。
-        const { thread } = await this.rpc.request('thread/read', { threadId: this.threadId, includeTurns: true })
-        if (thread.turns?.some(t => t.items?.some(i => i.type === 'userMessage' && i.content?.some(c => c.type === 'text' && c.text.includes(`[feishu-delivery:${key}]`))))) {
+        const containsDelivery = t => t.items?.some(i => i.type === 'userMessage' && i.content?.some(c => c.type === 'text' && c.text.includes(`[feishu-delivery:${key}]`)))
+        let turns
+        try {
+          const { thread } = await this.rpc.request('thread/read', { threadId: this.threadId, includeTurns: true })
+          turns = thread.turns ?? []
+        } catch (error) {
+          if (error.message !== 'list_turns is not supported yet') throw error
+          turns = []
+          let cursor
+          do {
+            const page = await this.rpc.request('thread/turns/list', { threadId: this.threadId, itemsView: 'full', sortDirection: 'desc', cursor })
+            turns.unshift(...page.data.reverse())
+            cursor = page.nextCursor
+          } while (cursor && !turns.some(containsDelivery))
+        }
+        if (turns.some(containsDelivery)) {
           this.accepted.add(key)
           this.emit('accepted', key)
           return key
         }
-        const active = thread.turns?.findLast(t => t.status === 'inProgress')
+        const active = turns.findLast(t => t.status === 'inProgress')
         if (this.stopped) {
           if (deferred) { await this.waitForTurn(this.turnId); continue }
           throw new Error('停止中，未送出')

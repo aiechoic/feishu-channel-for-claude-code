@@ -3,12 +3,13 @@ import { appendFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 let active = null, sequence = 0
 let compactUntil = 0
+const [pagedLogDir, deliveredKey] = process.argv.slice(2)
 const send = m => console.log(JSON.stringify(m))
 const notify = (method, params) => send({ method, params: { threadId: 'thread_example', ...params } })
 createInterface({ input: process.stdin }).on('line', line => {
   const m = JSON.parse(line)
   if (m.id === undefined) return
-  appendFileSync(`${process.env.FAKE}/codex.log`, JSON.stringify(m) + '\n')
+  appendFileSync(`${pagedLogDir ?? process.env.FAKE}/codex.log`, JSON.stringify(m) + '\n')
   let result = {}
   if (m.method === 'turn/steer' && process.env.FAKE_COMPACT_ONCE === '1' && compactUntil === 0) {
     compactUntil = Date.now() + 11_000
@@ -23,6 +24,18 @@ createInterface({ input: process.stdin }).on('line', line => {
     return
   }
   if (m.method === 'thread/start' || m.method === 'thread/resume') result = { thread: { id: 'thread_example' } }
+  if (m.method === 'thread/read' && pagedLogDir) {
+    send({ id: m.id, error: { code: -32600, message: 'list_turns is not supported yet' } })
+    return
+  }
+  if (m.method === 'thread/turns/list' && pagedLogDir) {
+    result = m.params.cursor === 'older'
+      ? { data: [{ id: 'live', status: 'inProgress' }, {
+          id: 'delivered', status: 'completed',
+          items: [{ type: 'userMessage', content: [{ type: 'text', text: `[feishu-delivery:${deliveredKey}]` }] }]
+        }], nextCursor: null }
+      : { data: [{ id: 'newer', status: 'completed' }], nextCursor: 'older' }
+  }
   if (m.method === 'thread/read') result = { thread: { turns: active ? [{ id: active, status: 'inProgress' }] : [] } }
   if (m.method === 'turn/start') {
     active = `turn_${++sequence}`

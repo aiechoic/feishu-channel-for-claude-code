@@ -17,8 +17,9 @@ import { HERE } from '../src/common.mjs'
 import { defaultConfigFile } from '../src/claude-launch.mjs'
 import { npmGlobalPrefix } from '../src/npm-prefix.mjs'
 
-const MARK = 'team-claude: feishu-channel-for-claude-code'
-const START = resolve(HERE, '..', 'bin', 'start.mjs').replaceAll('\\', '/')
+const name = process.argv.includes('--codex') ? 'team-codex' : 'team-claude'
+const MARK = name + ': feishu-channel-for-claude-code'
+const START = resolve(HERE, '..', 'bin', name === 'team-codex' ? 'team-codex.mjs' : 'start.mjs').replaceAll('\\', '/')
 const isWin = process.platform === 'win32'
 
 const argv = process.argv.slice(2)
@@ -44,7 +45,7 @@ const shq = p => `'${p.replaceAll("'", "'\\''")}'`
 const cmdq = p => p.replaceAll('%', '%%')
 const sh = `#!/bin/sh\n# ${MARK}\nexec node ${shq(START)} "$@"\n`
 const cmd = `@echo off\r\nrem ${MARK}\r\nsetlocal\r\nnode "${cmdq(START)}" %*\r\n`
-const files = isWin ? [['team-claude.cmd', cmd], ['team-claude', sh]] : [['team-claude', sh]]
+const files = isWin ? [[name + '.cmd', cmd], [name, sh]] : [[name, sh]]
 
 /** 往 dir 里写；目录不可写返回 false，其他错误照抛 */
 function tryInstall(dir) {
@@ -95,4 +96,4 @@ if (!onPath) {
     ? `${dir} 不在 PATH 上：在「系统属性 → 环境变量」里把它加进用户的 Path，重开终端。`
     : `${dir} 不在 PATH 上：在 ~/.bashrc（或你用的 shell 的配置）里加一行 export PATH="${dir}:$PATH"，重开终端。`)
 }
-console.log('以后在工作目录打 team-claude 就带着飞书 channel 启动（team-claude --new 开新会话）。')
+if (name === 'team-claude') console.log('以后在工作目录打 team-claude 就带着飞书 channel 启动（team-claude --new 开新会话）。')

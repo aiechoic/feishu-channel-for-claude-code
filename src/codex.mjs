@@ -20,11 +20,11 @@ if (!platformOf(cfg).codex) {
 const P = paths(cfg)
 mkdirSync(P.dir, { recursive: true })
 const sessionFile = join(P.dir, `${cfg.appId}-codex.json`)
-let lock
+let lock, readyThread
 // 沿用 supervise 的状态命名空间，第二个接收端不能接管桥接。
 const lockPath = P.superSock + '-codex'
 async function claim() {
-  lock = createServer(s => s.end())
+  lock = createServer(s => s.end(JSON.stringify({ threadId: readyThread, shared: process.env.FEISHU_CODEX_SHARED === '1' })))
   await new Promise((ok, fail) => { lock.once('error', fail); lock.listen(lockPath, ok) })
 }
 try { await claim() } catch (e) {
@@ -39,7 +39,8 @@ try { await claim() } catch (e) {
   await claim()
 }
 const saved = existsSync(sessionFile) ? JSON.parse(readFileSync(sessionFile, 'utf8')) : {}
-const rpc = new CodexRpc(cfg.codex?.command ?? 'codex', cfg.codex?.args)
+const rpcArgs = process.env.FEISHU_CODEX_SHARED === '1' ? ['app-server', 'proxy'] : cfg.codex?.args
+const rpc = new CodexRpc(cfg.codex?.command ?? 'codex', rpcArgs)
 let link, timer, stopped = false, session
 let accepting = false
 let bufferedHooks = []
@@ -72,7 +73,7 @@ const { thread } = await rpc.request(attached || saved.threadId ? 'thread/resume
   ? { threadId: attached, excludeTurns: false }
   : { ...options, ...(saved.threadId ? { threadId: saved.threadId } : {}) })
 let commandRoot = rpc.child.pid
-if ((cfg.codex?.args ?? ['app-server', 'proxy']).includes('proxy')) {
+if ((rpcArgs ?? ['app-server', 'proxy']).includes('proxy')) {
   const daemonFile = join(process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'app-server-daemon', 'daemon.pid')
   commandRoot = JSON.parse(readFileSync(daemonFile, 'utf8')).pid
   const root = proc.info(commandRoot)
@@ -104,6 +105,7 @@ function dial() {
   const c = connect(P.sock)
   c.on('error', () => {})
   c.on('connect', () => {
+    readyThread = thread.id
     link = c
     send({ t: 'hello', claudePid: rpc.child.pid, bridgePid: process.pid })
     if (session.turnId) send({ t: 'hook', event: 'UserPromptSubmit' })
@@ -125,7 +127,7 @@ function dial() {
       exit(1)
     }
   })
-  c.on('close', () => { if (link === c) link = null; if (!stopped) setTimeout(dial, 1000) })
+  c.on('close', () => { if (link === c) { link = null; readyThread = undefined }; if (!stopped) setTimeout(dial, 1000) })
 }
 let lastStop = '', lastHeartbeat = 0
 timer = setInterval(() => {
