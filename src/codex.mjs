@@ -71,6 +71,9 @@ if (cfg.codex?.model) options.model = cfg.codex.model
 const permissions = {}
 if (cfg.codex?.approvalPolicy) permissions.approvalPolicy = cfg.codex.approvalPolicy
 if (cfg.codex?.sandbox) permissions.sandbox = cfg.codex.sandbox
+// 本 channel 自己的工具（reply、send_file、定时等）的审批方式：approvalPolicy=never 时 Codex 会把要审批的 MCP 调用直接拒掉，
+// 运维可以显式写 "approve" 免审；不写沿用 Codex 默认（按工具标注判定）。
+if (cfg.codex?.toolsApprovalMode) options.config.mcp_servers.feishu.default_tools_approval_mode = cfg.codex.toolsApprovalMode
 if (typeof cfg.codex?.networkAccess === 'boolean') {
   options.config.sandbox_workspace_write = { network_access: cfg.codex.networkAccess }
   permissions.config = { sandbox_workspace_write: options.config.sandbox_workspace_write }

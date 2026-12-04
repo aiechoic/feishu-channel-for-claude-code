@@ -20,7 +20,7 @@ test('owned Codex + real daemon + tools-only MCP: whitelist, busy steer, stop, r
   const dir = mkdtempSync(join(tmpdir(), 'feishu-codex-'))
   const cfgFile = join(dir, 'config.json')
   const cfg = { appId: 'cli_example', appSecret: 'test', allow: ['ou_ok'], stateDir: dir, statusChat: 'oc_group', sweepSec: 0, recallPollSec: 0, scheduleTickSec: 0.05, cardDebounceSec: 0.05, name: 'worker-x',
-    codex: { command: process.execPath, args: [join(root, 'test/fake-codex.mjs')], cwd: dir, approvalPolicy: 'never', sandbox: 'workspace-write', networkAccess: true } }
+    codex: { command: process.execPath, args: [join(root, 'test/fake-codex.mjs')], cwd: dir, approvalPolicy: 'never', sandbox: 'workspace-write', networkAccess: true, toolsApprovalMode: 'approve' } }
   writeFileSync(cfgFile, JSON.stringify(cfg))
   writeFileSync(join(dir, 'messages.json'), '[]')
   writeFileSync(join(dir, 'cli_example-seen.txt'), 'om_old')
@@ -65,7 +65,8 @@ test('owned Codex + real daemon + tools-only MCP: whitelist, busy steer, stop, r
     assert.equal(startCall.params.approvalPolicy, 'never')
     assert.equal(startCall.params.sandbox, 'workspace-write')
     assert.deepEqual(startCall.params.config.sandbox_workspace_write, { network_access: true })
-    assert.ok(startCall.params.config.mcp_servers.feishu, '工具 MCP 配置仍在')
+    assert.equal(startCall.params.config.mcp_servers.feishu.default_tools_approval_mode, 'approve', '本 channel 工具的审批方式透传')
+    assert.equal(startCall.params.config.mcp_servers.feishu.env.FEISHU_CODEX_TOOLS_ONLY, '1')
     const methods = calls().map(m => m.method)
     assert.ok(methods.indexOf('thread/name/set') > methods.indexOf('thread/start'), methods.join(' '))
     assert.deepEqual(calls().find(m => m.method === 'thread/name/set').params, { threadId: 'thread_example', name: '飞书 · worker-x' })

@@ -243,12 +243,25 @@ node bin/setup.mjs --codex /path/to/config.json
 node src/codex.mjs /path/to/config.json
 ```
 
-Without `threadId` a dedicated session is created and its UUID saved in `<stateDir>/<appId>-codex.json`. `setup --codex` writes a `codex.config.toml` snippet with the MCP server (tools only); merge `mcp_servers.feishu` into the workspace's trusted `.codex/config.toml` and reload MCP. By default it connects to the local shared daemon through `codex app-server proxy`; set `codex.args` to `["app-server", "--listen", "stdio://"]` for a dedicated process.
+Without `threadId` a dedicated session is created and its UUID saved in `<stateDir>/<appId>-codex.json`. The receiver names that session (`飞书 · <name>`) right away: Codex does not persist a new thread until it is named or has a turn, and a terminal cannot `codex resume` an unpersisted thread. A session attached through `threadId` is not renamed. `setup --codex` writes a `codex.config.toml` snippet with the MCP server (tools only); merge `mcp_servers.feishu` into the workspace's trusted `.codex/config.toml` and reload MCP. By default it connects to the local shared daemon through `codex app-server proxy`; set `codex.args` to `["app-server", "--listen", "stdio://"]` for a dedicated process.
 
 - Busy/idle comes from app-server turn/item events (no Claude Code hooks). Idle wake uses `turn/start`, busy follow-ups `turn/steer`, stop and recall `turn/interrupt`. An ack is sent only after the RPC succeeds.
 - Stop also cleans up the current turn's command processes, only when the process can be matched to this thread unambiguously; otherwise it only interrupts the turn. There is no synchronous pre-tool gate.
 - If Codex rejects a steer during compaction, the receiver waits for the turn to finish and retries; delivery markers in the history prevent duplicates. Ambiguous RPC failures keep the queue and exit instead of risking duplicate execution.
 - Supported on Linux and Windows; macOS lacks the `/proc` process ownership data this needs.
+- When another session sends `hello` to the same daemon (for example Claude Code reopened in the same workspace), the daemon tells the previous one it was replaced. The Codex receiver exits (`team-codex --status` then reports it offline); a Claude Code bridge stops receiving messages and does not take the bot back, but its tools keep working. Close the other session and run `team-codex` again to switch back.
+- While a turn waits for an approval in the terminal (`waitingOnApproval`), the daemon log and the status card show it. The receiver never answers approvals itself.
+
+Permissions are Codex's own defaults unless the configuration says otherwise. These optional `codex` fields are passed to `thread/start` and `thread/resume`:
+
+| Field | Codex setting | Values |
+|---|---|---|
+| `approvalPolicy` | approval policy | `untrusted`, `on-request`, `never` |
+| `sandbox` | sandbox mode | `read-only`, `workspace-write`, `danger-full-access` |
+| `networkAccess` | `sandbox_workspace_write.network_access` | `true` / `false` (only matters with `workspace-write`) |
+| `toolsApprovalMode` | `mcp_servers.feishu.default_tools_approval_mode` | `auto`, `prompt`, `writes`, `approve` |
+
+Risks: `approvalPolicy: "never"` means nothing waits for a person; commands that would need approval fail instead, and MCP tool calls that Codex wants approved are rejected ("MCP tool call requires approval, but approval policy is never") unless `toolsApprovalMode` is `approve`. `sandbox: "danger-full-access"` lets the session read and write anything the OS user can, including credentials, and use the network; combined with `never` it is the same trust level as running Claude Code with permission prompts skipped, so the workspace rules (`AGENTS.md`) are the only guard. `toolsApprovalMode: "approve"` lets the session send messages and files through this channel without asking; the allowlist still limits who can reach the session, not what it sends.
 
 ## Restarting the daemon
 
