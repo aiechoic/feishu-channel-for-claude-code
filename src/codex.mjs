@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { connect, createServer } from 'node:net'
 import { join, resolve } from 'node:path'
@@ -19,7 +19,36 @@ if (!platformOf(cfg).codex) {
 }
 const P = paths(cfg)
 mkdirSync(P.dir, { recursive: true })
+const restartsFile = join(P.dir, `${cfg.appId}-codex-restarts.json`)
 const sessionFile = join(P.dir, `${cfg.appId}-codex.json`)
+const RESTART_WINDOW_MS = 30 * 60_000, RESTART_MAX = 5
+const RESTART_BASE_MS = Number(process.env.FEISHU_CODEX_RESTART_BASE_MS ?? 5000)
+if (process.env.FEISHU_CODEX_ALERT) {
+  // 自动重连停下时起的报警进程：经常驻进程的 reply 工具发到 statusChat（没配就发到最近来消息的会话），发完退出
+  const saved = existsSync(sessionFile) ? JSON.parse(readFileSync(sessionFile, 'utf8')) : {}
+  const chat = cfg.statusChat || saved.lastChat
+  if (!chat) console.error('没有可报告的会话（statusChat 未配、也没收到过消息），只记日志')
+  else {
+    const ok = await new Promise(done => {
+      const c = connect(P.sock)
+      const t = setTimeout(() => { c.destroy(); done(false) }, 10_000)
+      c.on('error', () => { clearTimeout(t); done(false) })
+      c.on('connect', () => c.write(`${JSON.stringify({ t: 'call', id: 1, name: 'reply', args: { chat_id: chat, text: process.env.FEISHU_CODEX_ALERT } })}\n`))
+      createInterface({ input: c }).on('error', () => {}).on('line', line => { clearTimeout(t); c.destroy(); done(!JSON.parse(line).result?.isError) })
+    })
+    console.error(ok ? `已报告到 ${chat}` : `报告到 ${chat} 失败`)
+  }
+  process.exit(1)
+}
+// 自动重连起的接收端：先等一会儿，让退出的那个放掉锁、代理那边缓过来
+const restartDelay = Number(process.env.FEISHU_CODEX_RESTART_DELAY_MS ?? 0)
+if (restartDelay > 0) {
+  await new Promise(ok => setTimeout(ok, restartDelay))
+  // 共享 daemon 要是也一起没了，先拉起来（已在运行时这条命令什么都不做），和 team-codex 一样
+  if (process.env.FEISHU_CODEX_SHARED === '1') {
+    try { execFileSync(cfg.codex?.command ?? 'codex', ['app-server', 'daemon', 'start'], { encoding: 'utf8', windowsHide: true, timeout: 60_000 }) } catch (e) { console.error(`codex app-server daemon start 失败：${e.message}`) }
+  }
+}
 let lock, readyThread
 // 沿用 supervise 的状态命名空间，第二个接收端不能接管桥接。
 const lockPath = P.superSock + '-codex'
@@ -41,12 +70,12 @@ try { await claim() } catch (e) {
 const saved = existsSync(sessionFile) ? JSON.parse(readFileSync(sessionFile, 'utf8')) : {}
 const rpcArgs = process.env.FEISHU_CODEX_SHARED === '1' ? ['app-server', 'proxy'] : cfg.codex?.args
 const rpc = new CodexRpc(cfg.codex?.command ?? 'codex', rpcArgs)
-let link, timer, stopped = false, session
+let link, timer, stopped = false, session, lastChat = saved.lastChat
 let accepting = false
 let bufferedHooks = []
 function persist() {
   const tmp = sessionFile + '.tmp'
-  writeFileSync(tmp, JSON.stringify({ threadId: session.threadId, accepted: [...session.accepted] }), { mode: 0o600 })
+  writeFileSync(tmp, JSON.stringify({ threadId: session.threadId, accepted: [...session.accepted], ...(lastChat ? { lastChat } : {}) }), { mode: 0o600 })
   renameSync(tmp, sessionFile)
 }
 const send = m => link?.write(`${JSON.stringify(m)}\n`)
@@ -59,7 +88,34 @@ function exit(code) {
   lock.close()
   process.exit(code)
 }
-rpc.on('disconnect', e => { console.error(e.message); exit(1) })
+// 代理（或专用 app-server）断了：记下原因，换一个新进程重连；短时间内反复断就停下，在群里报一声。
+function restart(e) {
+  if (stopped) return
+  console.error(`[${new Date().toISOString()}] ${e.message}`)
+  stopped = true
+  clearInterval(timer)
+  link?.destroy()
+  rpc.close()
+  lock.close()
+  let recent = []
+  try { recent = JSON.parse(readFileSync(restartsFile, 'utf8')) } catch {}
+  recent = recent.filter(t => Date.now() - t < RESTART_WINDOW_MS)
+  const env = { ...process.env }
+  if (recent.length >= RESTART_MAX) {
+    console.error(`${RESTART_WINDOW_MS / 60_000} 分钟内已自动重连 ${recent.length} 次，停止重连；排查后重开 team-codex`)
+    env.FEISHU_CODEX_ALERT = `[Codex 接收端] ${cfg.name ?? cfg.appId}：Codex 连接 ${RESTART_WINDOW_MS / 60_000} 分钟内断了 ${recent.length + 1} 次，已停止自动重连，飞书消息和定时送不进会话。需要在这台机器上重开 team-codex。最后一次原因：${e.message.split('\n')[0]}`
+  } else {
+    recent.push(Date.now())
+    writeFileSync(restartsFile, JSON.stringify(recent))
+    const delay = Math.min(RESTART_BASE_MS * 2 ** (recent.length - 1), 60_000)
+    console.error(`${delay / 1000} 秒后自动重连（${RESTART_WINDOW_MS / 60_000} 分钟内第 ${recent.length} 次）`)
+    env.FEISHU_CODEX_RESTART_DELAY_MS = String(delay)
+  }
+  // 新进程接着写同一份日志（继承 stdout / stderr）：重连的认领锁、resume 同一个 thread，没确认的投递由 daemon 重发；报警的发完就退。
+  spawn(process.execPath, process.argv.slice(1), { detached: true, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'], env }).unref()
+  process.exit(1)
+}
+rpc.on('disconnect', restart)
 process.on('unhandledRejection', e => { console.error(e.message); exit(1) })
 await rpc.initialize()
 const options = {
@@ -138,13 +194,15 @@ function dial() {
       if (m.t !== 'push') return
       const previousTurn = session.turnId
       await session.accept(m)
+      if (m.meta?.chat_id && m.meta.chat_id !== lastChat) { lastChat = m.meta.chat_id; persist() }
       // RPC 接受投递后先确认，再仅为新轮次发送唤醒 hook。
       send({ t: 'ack', pushId: m.pushId })
       const confirmation = session.deliveryHook(previousTurn)
       if (confirmation) send(confirmation)
       flushHooks()
     } catch (e) {
-      // 投递结果不明时不确认，恢复前由操作者核对会话。
+      // 代理断了的那次投递交给自动重连（没确认，daemon 会重发）；其余投递结果不明时不确认，恢复前由操作者核对会话。
+      if (rpc.failed) return
       console.error(`Codex delivery failed: ${e.message}`)
       exit(1)
     }

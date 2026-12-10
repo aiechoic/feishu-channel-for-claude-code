@@ -4,6 +4,8 @@ import { createInterface } from 'node:readline'
 import { Duplex } from 'node:stream'
 import WebSocket from 'ws'
 
+const STDERR_TAIL = 4000
+
 /** 连接专用 app-server，或显式选择的共享 daemon 代理。 */
 export class CodexRpc extends EventEmitter {
   constructor(command = 'codex', args = ['app-server', 'proxy']) {
@@ -11,9 +13,15 @@ export class CodexRpc extends EventEmitter {
     this.nextId = 0
     this.pending = new Map()
     this.child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-    this.child.stderr.on('data', () => {})
+    // stderr 只留最后一段：代理退出时连同退出码 / 信号写进接收端日志，事后查得到为什么退。
+    this.stderrTail = ''
+    this.child.stderr.on('data', d => { this.stderrTail = (this.stderrTail + d).slice(-STDERR_TAIL) })
     this.child.on('error', e => this.fail(e))
-    this.child.on('exit', () => this.fail(new Error('Codex app-server proxy exited')))
+    // close 在 stdio 都读完之后才来，stderr 不会缺尾巴
+    this.child.on('close', (code, signal) => {
+      const tail = this.stderrTail.trim()
+      this.fail(new Error(`Codex app-server proxy exited (code ${code ?? '-'}, signal ${signal ?? '-'})${tail ? `; stderr tail:\n${tail}` : '; stderr empty'}`))
+    })
     const receive = line => {
       let m
       try { m = JSON.parse(line) } catch { return }
@@ -34,22 +42,31 @@ export class CodexRpc extends EventEmitter {
         stream.setTimeout = stream.setNoDelay = stream.setKeepAlive = () => stream
         return stream
       } })
-      this.ready = new Promise((ok, fail) => { this.ws.once('open', ok); this.ws.once('error', fail) })
+      // 握手失败和连接断开都跟着 disconnect 一起报：代理退出时 WebSocket 先出错 / 先关，等一下子进程的退出码，原因以它为准
+      this.ready = new Promise((ok, fail) => { this.ws.once('open', ok); this.once('disconnect', fail) })
+      this.ready.catch(() => {})
+      const afterExit = error => {
+        const timer = setTimeout(() => this.fail(error), 1000)
+        this.child.once('close', () => clearTimeout(timer))
+      }
       this.ws.on('message', receive)
-      this.ws.on('error', e => this.fail(e))
-      this.ws.on('close', () => this.fail(new Error('Codex WebSocket closed')))
+      this.ws.on('error', afterExit)
+      this.ws.on('close', () => afterExit(new Error('Codex WebSocket closed')))
     } else {
       this.ready = Promise.resolve()
       createInterface({ input: this.child.stdout }).on('line', receive)
     }
   }
   fail(error) {
+    if (this.failed) return
+    this.failed = error
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(error) }
     this.pending.clear()
     this.emit('disconnect', error)
   }
   async request(method, params) {
     await this.ready
+    if (this.failed) throw this.failed
     const id = ++this.nextId
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`RPC timeout: ${method}; delivery uncertain`)) }, 30_000)
