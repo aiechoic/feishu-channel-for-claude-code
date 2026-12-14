@@ -53,7 +53,29 @@ let lock, readyThread
 // 沿用 supervise 的状态命名空间，第二个接收端不能接管桥接。
 const lockPath = P.superSock + '-codex'
 async function claim() {
-  lock = createServer(s => s.end(JSON.stringify({ threadId: readyThread, shared: process.env.FEISHU_CODEX_SHARED === '1' })))
+  lock = createServer(socket => {
+    const shared = process.env.FEISHU_CODEX_SHARED === '1'
+    const reply = extra => socket.end(JSON.stringify({ threadId: readyThread, shared, ...extra }))
+    socket.on('error', () => {})
+    // 旧启动器只连接、不写数据。新建请求用单字节 N，普通查询保持原响应格式。
+    const fallback = setTimeout(() => {
+      socket.off('data', request)
+      reply()
+    }, 200)
+    socket.on('close', () => clearTimeout(fallback))
+    async function request(chunk) {
+      clearTimeout(fallback)
+      if (chunk.toString() === 'I') return reply({ pid: process.pid })
+      if (!shared || !readyThread || chunk.toString() !== 'N') return reply()
+      try {
+        await switchThread()
+        reply({ created: true })
+      } catch (error) {
+        reply({ error: error.message })
+      }
+    }
+    socket.once('data', request)
+  })
   await new Promise((ok, fail) => { lock.once('error', fail); lock.listen(lockPath, ok) })
 }
 try { await claim() } catch (e) {
@@ -68,14 +90,16 @@ try { await claim() } catch (e) {
   await claim()
 }
 const saved = existsSync(sessionFile) ? JSON.parse(readFileSync(sessionFile, 'utf8')) : {}
+const fresh = process.env.FEISHU_CODEX_NEW === '1'
+delete process.env.FEISHU_CODEX_NEW
 const rpcArgs = process.env.FEISHU_CODEX_SHARED === '1' ? ['app-server', 'proxy'] : cfg.codex?.args
 const rpc = new CodexRpc(cfg.codex?.command ?? 'codex', rpcArgs)
 let link, timer, stopped = false, session, lastChat = saved.lastChat
 let accepting = false
 let bufferedHooks = []
-function persist() {
+function persist(threadId = session.threadId) {
   const tmp = sessionFile + '.tmp'
-  writeFileSync(tmp, JSON.stringify({ threadId: session.threadId, accepted: [...session.accepted], ...(lastChat ? { lastChat } : {}) }), { mode: 0o600 })
+  writeFileSync(tmp, JSON.stringify({ threadId, accepted: [...session.accepted], ...(lastChat ? { lastChat } : {}) }), { mode: 0o600 })
   renameSync(tmp, sessionFile)
 }
 const send = m => link?.write(`${JSON.stringify(m)}\n`)
@@ -135,12 +159,15 @@ if (typeof cfg.codex?.networkAccess === 'boolean') {
   permissions.config = { sandbox_workspace_write: options.config.sandbox_workspace_write }
 }
 const attached = cfg.codex?.threadId
-const { thread } = await rpc.request(attached || saved.threadId ? 'thread/resume' : 'thread/start', attached
-  ? { threadId: attached, excludeTurns: false, ...permissions }
-  : { ...permissions, ...options, ...(saved.threadId ? { threadId: saved.threadId } : {}) })
-// 新 thread 在第一轮之前不落盘，别的连接（team-codex 打开的终端）resume 会报 no rollout found；
-// 起个名字就落盘，不用跑模型。只给接收端自己建的 thread 起名，接上的现有会话不改名。
-if (!attached && !thread.name) await rpc.request('thread/name/set', { threadId: thread.id, name: `飞书 · ${cfg.name ?? cfg.appId}` })
+async function openThread(threadId) {
+  const { thread } = await rpc.request(threadId ? 'thread/resume' : 'thread/start', attached
+    ? { threadId: attached, excludeTurns: false, ...permissions }
+    : { ...permissions, ...options, ...(threadId ? { threadId } : {}) })
+  // 起名使新会话在第一轮前就落盘，终端才能 resume。
+  if (!attached && !thread.name) await rpc.request('thread/name/set', { threadId: thread.id, name: `飞书 · ${cfg.name ?? cfg.appId}` })
+  return thread
+}
+const thread = await openThread(attached || (fresh ? undefined : saved.threadId))
 let commandRoot = rpc.child.pid
 if ((rpcArgs ?? ['app-server', 'proxy']).includes('proxy')) {
   const daemonFile = join(process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'app-server-daemon', 'daemon.pid')
@@ -148,13 +175,36 @@ if ((rpcArgs ?? ['app-server', 'proxy']).includes('proxy')) {
   const root = proc.info(commandRoot)
   if (!root || !/^codex(?:\.exe)?$/i.test(root.name) || !root.cmd.includes('app-server')) throw new Error('无法验证共享 Codex daemon 的进程归属')
 }
-session = new CodexSession(rpc, thread.id, saved.threadId === thread.id ? saved.accepted : [], new CodexCommands(proc, commandRoot, process.platform, Date.now, {
+session = new CodexSession(rpc, thread.id, fresh || saved.threadId === thread.id ? saved.accepted : [], new CodexCommands(proc, commandRoot, process.platform, Date.now, {
   threadId: thread.id,
   report: message => console.log(`Codex command cleanup: ${message}`),
 }))
 session.on('killed', ids => console.log(`Codex command cleanup: killed ${ids.join(' ')}`))
 session.turnId = thread.turns?.findLast(t => t.status === 'inProgress')?.id ?? null
-session.on('accepted', persist)
+session.on('accepted', () => persist())
+let switching = false, deliveries = 0
+async function switchThread() {
+  if (attached) throw new Error('--new conflicts with a fixed codex.threadId')
+  if (switching || deliveries || session.turnId || session.waitingApproval) throw new Error('Receiver busy; retry --new after the current turn')
+  const serial = session.serial
+  switching = true
+  try {
+    const next = await openThread()
+    // 如有新投递或终端开跑，保留原会话。写盘成功后同步切换路由和命令归属。
+    if (!link || serial !== session.serial || deliveries || session.turnId || session.waitingApproval) {
+      throw new Error('Receiver busy or offline; check --status')
+    }
+    persist(next.id)
+    session.threadId = next.id
+    session.commands.threadId = next.id
+    session.commands.items.clear()
+    session.stopped = false
+    readyThread = next.id
+    console.log(`Codex thread ${next.id}; state ${sessionFile}`)
+  } finally {
+    switching = false
+  }
+}
 function flushHooks() {
   accepting = false
   for (const hook of bufferedHooks) send(hook)
@@ -176,7 +226,7 @@ function dial() {
   const c = connect(P.sock)
   c.on('error', () => {})
   c.on('connect', () => {
-    readyThread = thread.id
+    readyThread = session.threadId
     link = c
     send({ t: 'hello', claudePid: rpc.child.pid, bridgePid: process.pid })
     if (session.turnId) send({ t: 'hook', event: 'UserPromptSubmit' })
@@ -193,7 +243,8 @@ function dial() {
       }
       if (m.t !== 'push') return
       const previousTurn = session.turnId
-      await session.accept(m)
+      deliveries++
+      try { await session.accept(m) } finally { deliveries-- }
       if (m.meta?.chat_id && m.meta.chat_id !== lastChat) { lastChat = m.meta.chat_id; persist() }
       // RPC 接受投递后先确认，再仅为新轮次发送唤醒 hook。
       send({ t: 'ack', pushId: m.pushId })

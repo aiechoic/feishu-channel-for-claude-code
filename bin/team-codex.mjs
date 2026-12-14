@@ -8,9 +8,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { HERE, paths, readConfig } from '../src/common.mjs'
 import { resolveConfig } from '../src/claude-launch.mjs'
 
-async function receiverStatus(socket) {
+async function receiverStatus(socket, request = '') {
   const client = connect(socket)
-  client.setTimeout(2000, () => client.destroy(new Error('receiver status timeout')))
+  client.setTimeout(request === 'N' ? 65000 : 2000, () => client.destroy(new Error('receiver timeout; check team-codex --status')))
+  if (request) client.once('connect', () => client.write(request))
   try {
     let reply = ''
     for await (const chunk of client) reply += chunk
@@ -25,15 +26,21 @@ async function receiverStatus(socket) {
 
 async function main() {
   const args = process.argv.slice(2)
-  if (args.length > 1 || (args.length && !['--headless', '--status', '--help'].includes(args[0]))) throw new Error('usage: team-codex [--headless | --status]')
-  if (args.includes('--help')) return console.log('team-codex [--headless | --status]')
+  const usage = 'team-codex [--new] [--headless] | team-codex --status'
+  if (args.length === 1 && args[0] === '--help') return console.log(usage)
+  const fresh = args.includes('--new')
+  const statusOnly = args.length === 1 && args[0] === '--status'
+  if (!statusOnly && (new Set(args).size !== args.length || args.some(a => !['--headless', '--new'].includes(a)))) {
+    throw new Error('usage: ' + usage)
+  }
   if (!['linux', 'win32'].includes(process.platform)) throw new Error('This shared-socket launcher requires Linux or Windows')
   process.env.FEISHU_CHANNEL_CONFIG = resolveConfig().file
   const cfg = readConfig()
+  if (fresh && cfg.codex?.threadId) throw new Error('--new conflicts with a fixed codex.threadId')
   const pathsForBot = paths(cfg)
   const lock = pathsForBot.superSock + '-codex'
   let status = await receiverStatus(lock)
-  if (args.includes('--status')) {
+  if (statusOnly) {
     console.log(JSON.stringify(status ?? { online: false }))
     if (!status?.threadId || !status.shared) process.exitCode = 1
     return
@@ -42,24 +49,35 @@ async function main() {
   const command = cfg.codex?.command ?? 'codex'
   const daemon = JSON.parse(execFileSync(command, ['app-server', 'daemon', 'start'], { encoding: 'utf8', windowsHide: true }).trim().split(/\r?\n/).at(-1))
   if (!daemon.socketPath) throw new Error('Missing shared daemon socket')
+  let freshPid
+  if (fresh && status) {
+    if (!status.threadId) throw new Error('Receiver still starting; check team-codex --status')
+    const reply = await receiverStatus(lock, 'N')
+    if (reply?.error) throw new Error(reply.error)
+    if (!reply?.created) throw new Error('Receiver does not support --new. Restart this bot’s receiver after upgrading.')
+    status = reply
+  }
   if (!status) {
     mkdirSync(pathsForBot.dir, { recursive: true })
     const log = join(pathsForBot.dir, cfg.appId + '-codex.log')
     const fd = openSync(log, 'a', 0o600)
     try {
       const child = spawn(process.execPath, [join(HERE, 'codex.mjs')], {
-        detached: true, windowsHide: true, stdio: ['ignore', fd, fd], env: { ...process.env, FEISHU_CODEX_SHARED: '1' }
+        detached: true, windowsHide: true, stdio: ['ignore', fd, fd],
+        env: { ...process.env, FEISHU_CODEX_SHARED: '1', FEISHU_CODEX_NEW: fresh ? '1' : '0' }
       })
       await once(child, 'spawn')
+      if (fresh) freshPid = child.pid
       child.unref()
     } finally { closeSync(fd) }
   }
   const deadline = Date.now() + 30000
   while (!status?.threadId && Date.now() < deadline) {
     await delay(200)
-    status = await receiverStatus(lock)
+    status = await receiverStatus(lock, freshPid ? 'I' : '')
   }
   if (!status?.shared || !status.threadId) throw new Error('Receiver unavailable. Inspect the bot-specific -codex.log in stateDir.')
+  if (freshPid && status.pid !== freshPid) throw new Error('Another receiver started concurrently; check team-codex --status')
   console.log('Feishu receiver thread', status.threadId)
   if (args.includes('--headless')) return
   // socketPath 是 daemon 自报的路径：Linux 上 /…/app-server-control.sock，Windows 上 C:\…\app-server-control.sock，原样拼在 unix:// 后面。

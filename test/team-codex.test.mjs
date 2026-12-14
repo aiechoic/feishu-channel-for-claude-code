@@ -51,7 +51,8 @@ test('team-codex --help 打用法；多余参数报错', async () => {
   try {
     let r = await run(t, ['--help'])
     assert.equal(r.status, 0, r.stderr)
-    assert.match(r.stdout, /team-codex \[--headless \| --status\]/)
+    assert.match(r.stdout, /team-codex \[--new\] \[--headless\]/)
+    assert.equal((await run(t, ['--new', '--status'])).status, 1)
     r = await run(t, ['--bogus'])
     assert.equal(r.status, 1)
     assert.match(r.stderr, /usage: team-codex/)
@@ -93,6 +94,42 @@ test('team-codex 连上已在跑的共享接收端：--headless 只报 threadId�
   }
 })
 
+test('--new attaches the terminal only to the newly created thread', async () => {
+  const t = setup()
+  let requests = 0
+  const server = createServer(socket => {
+    if (++requests === 1) return socket.end(JSON.stringify({ shared: true, threadId: 'old' }))
+    socket.once('data', data => {
+      assert.equal(data.toString(), 'N')
+      socket.end(JSON.stringify({ shared: true, threadId: 'fresh', created: true }))
+    })
+  })
+  try {
+    await new Promise(ok => server.listen(t.lock, ok))
+    const result = await run(t, ['--new'])
+    assert.equal(result.status, 7, result.stderr)
+    assert.equal(JSON.parse(readFileSync(join(t.root, 'resume-args.json'))).at(-1), 'fresh')
+  } finally {
+    server.close()
+    rmSync(t.root, { recursive: true, force: true })
+  }
+})
+
+test('--new refuses a legacy receiver and a pinned thread', async () => {
+  const t = setup()
+  const server = await fakeReceiver(t.lock, { shared: true, threadId: 'old' })
+  try {
+    assert.match((await run(t, ['--new', '--headless'])).stderr, /does not support/)
+    t.cfg.codex.threadId = 'pinned'
+    writeFileSync(join(t.root, '.feishu-channel', 'config.json'), JSON.stringify(t.cfg))
+    assert.match((await run(t, ['--new'])).stderr, /fixed codex.threadId/)
+    assert.equal(existsSync(join(t.root, 'resume-args.json')), false)
+  } finally {
+    server.close()
+    rmSync(t.root, { recursive: true, force: true })
+  }
+})
+
 test('team-codex：独立接收端占着这个机器人时不接管', async () => {
   const t = setup()
   let server
@@ -123,7 +160,7 @@ test('install --codex：装出 team-codex（Windows 还有 team-codex.cmd），�
       : spawnSync(join(dir, name), args.split(' '), { cwd: t.root, env, encoding: 'utf8' })
     let run = call('--help')
     assert.equal(run.status, 0, run.stderr)
-    assert.match(run.stdout, /team-codex \[--headless \| --status\]/)
+    assert.match(run.stdout, /team-codex \[--new\] \[--headless\]/)
     run = call('--status')
     assert.equal(run.status, 1, '没有接收端')
     assert.deepEqual(JSON.parse(run.stdout), { online: false })
