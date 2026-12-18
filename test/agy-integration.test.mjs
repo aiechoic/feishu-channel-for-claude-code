@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { connect } from 'node:net'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, dirname, join, resolve, sep } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { test } from 'node:test'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { paths } from '../src/common.mjs'
+import { startFakeAgyServer } from './fake-agy-server.mjs'
+
+const root = dirname(dirname(fileURLToPath(import.meta.url)))
+
+async function until(fn, attempts = 250) {
+  for (let i = 0; i < attempts; i++) { if (fn()) return; await sleep(50) }
+  assert.fail('agy integration timeout')
+}
+
+test('Antigravity receiver + real daemon + tools-only MCP: whitelist, busy NEXT_INVOCATION, stop, recall, schedule, approval, resume, drop reconnect and takeover', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'feishu-agy-'))
+  const folderUri = pathToFileURL(dir).href
+  const fakeAgy = await startFakeAgyServer({
+    projects: [{ id: 'proj_agy_test', projectResources: { resources: [{ gitFolder: { folderUri } }] } }],
+  })
+  const cfgFile = join(dir, 'config.json')
+  const cfg = {
+    appId: 'cli_agy_ex',
+    appSecret: 'test',
+    allow: ['ou_ok'],
+    stateDir: dir,
+    statusChat: 'oc_group',
+    sweepSec: 0,
+    recallPollSec: 0,
+    scheduleTickSec: 0.05,
+    cardDebounceSec: 0.05,
+    name: 'leader-agy',
+    agy: { address: fakeAgy.address, csrfToken: fakeAgy.csrfToken, cwd: dir, model: 'pro' },
+  }
+  writeFileSync(cfgFile, JSON.stringify(cfg))
+  writeFileSync(join(dir, 'messages.json'), '[]')
+  writeFileSync(join(dir, 'cli_agy_ex-seen.txt'), 'om_old')
+  const env = {
+    ...process.env,
+    FEISHU_CHANNEL_CONFIG: cfgFile,
+    FEISHU_ADAPTER: join(root, 'test/fake-feishu.mjs'),
+    FAKE: dir,
+    FEISHU_TEST_PROCESS_DIR: dir,
+    FEISHU_AGY_RESTART_BASE_MS: '80',
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(join(root, 'test/owned-daemon.mjs')).href}`,
+  }
+  const read = name => existsSync(join(dir, name)) ? readFileSync(join(dir, name), 'utf8') : ''
+  const owned = () => read('owned-processes.jsonl').trim().split('\n').filter(Boolean).map(JSON.parse)
+  const alive = pid => {
+    try { process.kill(pid, 0); return true } catch (error) { if (error.code === 'ESRCH') return false; throw error }
+  }
+  async function stop(child) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return
+    const exit = new Promise(ok => child.once('exit', ok))
+    child.kill('SIGTERM')
+    const fallback = setTimeout(() => child.kill('SIGKILL'), 2000)
+    try { await exit } finally { clearTimeout(fallback) }
+  }
+
+  const messages = []
+  function add(id, content, sender = 'ou_ok') {
+    messages.push({ chat_id: 'oc_group', message_id: id, content, msg_type: 'text', sender: { id: sender, sender_type: 'user' } })
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify(messages))
+    writeFileSync(join(dir, 'fire'), 'oc_group')
+  }
+
+  let receiver, client, daemon
+  const start = () => spawn(process.execPath, [join(root, 'src/agy.mjs'), cfgFile], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+  try {
+    daemon = spawn(process.execPath, [join(root, 'src/daemon.mjs')], { env, stdio: 'ignore', windowsHide: true })
+    await until(() => read('cli_agy_ex.log').includes('全量补漏结束'))
+    add('om_a1', 'one')
+    add('om_a2', 'two')
+    add('om_a3', 'three')
+    await until(() => (read('cli_agy_ex.log').match(/入队/g) ?? []).length >= 3)
+
+    receiver = start()
+    await until(() => read('cli_agy_ex.log').includes('桥已连上'))
+
+    const createCall = fakeAgy.calls.find(c => c.method === 'CreateConversation')
+    assert.ok(createCall, '首次启动创建 Antigravity 会话')
+    assert.equal(createCall.params.projectId, 'proj_agy_test')
+    assert.equal(createCall.params.title, '飞书 · leader-agy')
+    assert.equal(createCall.params.model, 'pro')
+
+    // 1. 闲时合并送达
+    await until(() => fakeAgy.calls.some(c => c.method === 'SendUserCascadeMessage'))
+    const firstSend = fakeAgy.calls.find(c => c.method === 'SendUserCascadeMessage')
+    assert.match(firstSend.params.items[0].text, /om_a1,om_a2,om_a3/)
+    assert.equal(firstSend.params.deliveryStrategy, undefined)
+
+    // 2. 忙时跟进（NEXT_INVOCATION）与工具生命周期上报
+    add('om_b', 'busy addition')
+    await until(() => fakeAgy.calls.filter(c => c.method === 'SendUserCascadeMessage').length >= 2)
+    const busySend = fakeAgy.calls.filter(c => c.method === 'SendUserCascadeMessage')[1]
+    assert.equal(busySend.params.deliveryStrategy, 'MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION')
+    await until(() => read('cli_agy_ex.log').includes('hook PreToolUse run_command'))
+    await until(() => read('cli_agy_ex.log').includes('标闲：Stop'))
+
+    const transport = new StdioClientTransport({ command: process.execPath, args: [join(root, 'src/bridge.mjs')], env: { ...env, FEISHU_CODEX_TOOLS_ONLY: '1' } })
+    client = new Client({ name: 'test-agy', version: '1' })
+    await client.connect(transport)
+
+    // 3. 非白名单消息过滤 & MCP reply
+    add('om_bad', 'ignored', 'ou_bad')
+    const countBefore = fakeAgy.calls.filter(c => c.method === 'SendUserCascadeMessage').length
+    await sleep(150)
+    assert.equal(fakeAgy.calls.filter(c => c.method === 'SendUserCascadeMessage').length, countBefore)
+
+    const reply = await client.callTool({ name: 'reply', arguments: { chat_id: 'oc_group', text: 'agy reply test' } })
+    assert.ok(!reply.isError)
+    assert.match(read('sent.txt'), /agy reply test/)
+
+    // 4. 远程「停」取消当前轮次
+    add('om_work', 'long work')
+    await until(() => fakeAgy.calls.filter(c => c.method === 'SendUserCascadeMessage').length === countBefore + 1)
+    add('om_stop', '停')
+    await until(() => fakeAgy.calls.some(c => c.method === 'CancelCascadeInvocation'))
+    await until(() => read('sent.txt').includes('已停'))
+
+    // 5. 撤回打断处理中的轮次
+    add('om_c', 'after stop')
+    await until(() => fakeAgy.calls.filter(c => c.method === 'SendUserCascadeMessage').length === countBefore + 2)
+    writeFileSync(join(dir, 'recall'), 'om_c')
+    await until(() => fakeAgy.calls.filter(c => c.method === 'CancelCascadeInvocation').length >= 2)
+    await until(() => read('cli_agy_ex.log').split('标闲：Stop').length >= 3)
+
+    // 6. 定时唤醒
+    const schedule = await client.callTool({ name: 'schedule_add', arguments: { kind: 'once', at: new Date(Date.now() + 800).toISOString(), text: 'agy scheduled wake' } })
+    assert.ok(!schedule.isError)
+    await until(() => fakeAgy.calls.some(c => c.method === 'SendUserCascadeMessage' && JSON.stringify(c.params).includes('agy scheduled wake')))
+    await until(() => read('cli_agy_ex.log').split('标闲：Stop').length >= 4)
+
+    // 7. 等审批映射到状态卡片
+    add('om_approval', '这步要审批')
+    await until(() => read('cli_agy_ex.log').includes('等审批：'))
+    await until(() => read('card.txt').includes('等审批'))
+    await until(() => read('cli_agy_ex.log').includes('审批已处理'))
+    await until(() => read('cli_agy_ex.log').split('标闲：Stop').length >= 5)
+
+    // 8. 接收端重启复用同一 conversationId，流断开自动重连
+    await stop(receiver)
+    const createCount = fakeAgy.calls.filter(c => c.method === 'CreateConversation').length
+    receiver = start()
+    await until(() => (read('cli_agy_ex.log').match(/桥已连上/g) ?? []).length >= 2)
+    assert.equal(fakeAgy.calls.filter(c => c.method === 'CreateConversation').length, createCount, '重连复用已保存的 conversationId，不新建会话')
+
+    fakeAgy.dropStreams()
+    await until(() => (read('cli_agy_ex.log').match(/桥已连上/g) ?? []).length >= 3)
+    assert.equal(JSON.parse(read('cli_agy_ex-agy-restarts.json')).length, 1)
+
+    // 9. 被另一会话（如 Codex / Claude）接管时自动退出不互抢
+    const other = connect(paths(cfg).sock)
+    other.on('error', () => {})
+    await new Promise(ok => other.once('connect', ok))
+    other.write(`${JSON.stringify({ t: 'hello', claudePid: 515151, bridgePid: 515152 })}\n`)
+    await until(() => read('cli_agy_ex.log').includes('桥已连上：claude 515151'))
+    other.destroy()
+  } catch (error) {
+    console.error(read('cli_agy_ex.log').slice(-4000))
+    throw error
+  } finally {
+    try { await client?.close() } finally {
+      await stop(receiver)
+      await stop(daemon)
+      await fakeAgy.close()
+      const pids = [...new Set(owned().filter(r => r.pid).map(r => r.pid))]
+      for (const pid of pids) { try { process.kill(pid, 'SIGTERM') } catch {} }
+      await until(() => pids.every(pid => !alive(pid)))
+      assert.ok(resolve(dir).startsWith(resolve(tmpdir()) + sep) && basename(dir).startsWith('feishu-agy-'))
+      rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+    }
+  }
+})

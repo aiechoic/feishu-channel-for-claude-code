@@ -33,6 +33,8 @@ One daemon serves both platforms. Everything that talks to Claude Code (delivery
 | `src/bridge.mjs` | MCP bridge over stdio; only forwards. Starts the supervisor if needed |
 | `src/hook.mjs` | Claude Code hook: reports busy/idle and tool names, ends the turn when the stop flag is set |
 | `src/supervise.mjs` | Supervisor: restarts the daemon, holds a local endpoint so one state directory runs one daemon |
+| `src/codex.mjs`, `src/codex-*.mjs`, `bin/team-codex.mjs` | Codex receiver (`codex app-server`) and `team-codex` launcher |
+| `src/agy.mjs`, `src/agy-*.mjs`, `bin/team-agy.mjs` | Antigravity receiver (Language Server HTTP + Connect stream) and `team-agy` launcher |
 | `bin/setup.mjs`, `bin/doctor.mjs`, `bin/restart.mjs`, `bin/install.mjs`, `bin/start.mjs` | Setup, self-check, daemon restart, the `team-claude` launcher |
 
 The daemon keeps running after the session closes. Messages and schedules wait for the next session.
@@ -301,3 +303,24 @@ Install with `node bin/install.mjs --codex`: on Linux it writes `team-codex`; on
 Use `team-codex --new` to create a fresh thread and route this bot's messages to it. Existing terminals stay on the previous thread. The next plain `team-codex` resumes the new one. Add `--headless` to switch without opening a terminal. Wait for the current turn to finish before switching. A fixed `codex.threadId` prevents switching. After upgrading from a version without this feature, restart the bot's receiver once.
 
 Use `team-codex --headless` to start or reconnect without opening a terminal, including when starting a container or at Windows logon. Use `team-codex --status` to query the live receiver socket. Receiver diagnostics, including why the Codex connection dropped, are in `stateDir/<appId>-codex.log`. Launch again after a container restart or when the receiver has stopped retrying. An existing independent receiver must exit before switching to shared mode.
+
+## Antigravity
+
+The daemon can also feed a Google Antigravity conversation through the local Antigravity Language Server (Feishu only).
+
+```json
+{ "agy": { "conversationId": "<conversation UUID>", "cwd": "<working directory>", "model": "pro" } }
+```
+
+```bash
+node bin/install.mjs --agy            # installs team-agy once per machine
+node bin/setup.mjs --agy /path/to/config.json
+team-agy                              # starts detached receiver, registers workspace feishu MCP, focuses conversation
+```
+
+- **Language Server discovery**: uses `agy.address` / `agy.csrfToken` (or `ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN`) when provided; otherwise discovers the active local Antigravity Hub / IDE / CLI Language Server from `~/.gemini/<surface>/daemon/hub_*.json` after verifying its process is alive.
+- **Project & conversation lifecycle**: resolves the Antigravity `projectId` matching `agy.cwd` (or the working directory). Without `agy.conversationId`, creates a conversation titled `飞书 · <name>` in that project and persists its UUID in `<stateDir>/<appId>-agy.json`.
+- **Workspace MCP scoping**: `team-agy` automatically ensures `<workspace>/.agents/mcp_config.json` includes the `feishu` tools-only MCP server (`reply` marked `eager: true`), preserving any other workspace MCP servers. Trust the workspace folder in Antigravity so `.agents/mcp_config.json` loads.
+- **Delivery, busy steer & stop**: idle deliveries wake the conversation via `SendUserCascadeMessage`; busy follow-ups set `MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION` (`continueExecution: true`) so they arrive right after the running tool step; remote `停` and recalls of active messages call `CancelCascadeInvocation` (`killBackgroundTasks: true`). Trajectory steps are checked for `[feishu-delivery:<key>]` markers to prevent duplicate submissions across retries and restarts.
+- **Live state, reconnects & takeover**: subscribes to `StreamAgentStateUpdates` (Connect stream) to report busy/idle, running tool names, and pending user approvals (`requestedInteraction` / `WAITING`) to the daemon log and status card. Stream drops retry with exponential backoff (5 s doubling up to 60 s; stops and alerts `statusChat` after 5 restarts in 30 minutes). If another client (`team-claude` or `team-codex`) takes over the bot's daemon socket, the Antigravity receiver exits cleanly without fighting back.
+- **Commands**: `team-agy` (start or focus), `team-agy --headless` (start without focusing UI), `team-agy --new` (switch to a fresh conversation when idle), `team-agy --status` (print JSON status from `<superSock>-agy`). Diagnostics live in `<stateDir>/<appId>-agy.log`.

@@ -55,6 +55,7 @@ export const PLATFORMS = {
     sendFile: true,
     sendFileHint: '常见图片格式（≤ 10MB）按图片发，其余按文件发（≤ 30MB）',
     codex: true,
+    agy: true,
   },
   wecom: {
     name: 'wecom',
@@ -87,6 +88,7 @@ export const PLATFORMS = {
     /** 默认全部放行：智能机器人只对企业内部成员可用、进不了外部群。配置 restrict: true 时才按 allow / allowChats 收窄 */
     allowAllByDefault: true,
     codex: false,
+    agy: false,
   },
 }
 

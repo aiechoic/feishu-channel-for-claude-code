@@ -17,9 +17,14 @@ import { HERE } from '../src/common.mjs'
 import { defaultConfigFile } from '../src/claude-launch.mjs'
 import { npmGlobalPrefix } from '../src/npm-prefix.mjs'
 
-const name = process.argv.includes('--codex') ? 'team-codex' : 'team-claude'
+if (process.argv.includes('--codex') && process.argv.includes('--agy')) {
+  console.error('--codex 和 --agy 不能同时传')
+  process.exit(1)
+}
+const name = process.argv.includes('--codex') ? 'team-codex' : process.argv.includes('--agy') ? 'team-agy' : 'team-claude'
 const MARK = name + ': feishu-channel-for-claude-code'
-const START = resolve(HERE, '..', 'bin', name === 'team-codex' ? 'team-codex.mjs' : 'start.mjs').replaceAll('\\', '/')
+const entryFile = name === 'team-codex' ? 'team-codex.mjs' : name === 'team-agy' ? 'team-agy.mjs' : 'start.mjs'
+const START = resolve(HERE, '..', 'bin', entryFile).replaceAll('\\', '/')
 const isWin = process.platform === 'win32'
 
 const argv = process.argv.slice(2)

@@ -7,9 +7,14 @@ import { channelCommand, writeClaudeFiles } from '../src/claude-launch.mjs'
 import { platformOf } from '../src/platform.mjs'
 
 const codexMode = process.argv.includes('--codex')
-process.argv = process.argv.filter(a => a !== '--codex')
+const agyMode = process.argv.includes('--agy')
+process.argv = process.argv.filter(a => a !== '--codex' && a !== '--agy')
 const cfgFile = configFile()
 const dir = dirname(cfgFile)
+if (codexMode && agyMode) {
+  console.error('--codex 和 --agy 不能同时传')
+  process.exit(2)
+}
 if (codexMode) {
   const p = platformOf(existsSync(cfgFile) ? JSON.parse(readFileSync(cfgFile, 'utf8')) : {})
   if (!p.codex) {
@@ -21,6 +26,27 @@ if (codexMode) {
   writeFileSync(join(dir, 'codex.config.toml'), toml)
   console.log(`node ${JSON.stringify(join(HERE, 'codex.mjs'))} ${JSON.stringify(cfgFile)}`)
   console.log(`MCP fragment: ${join(dir, 'codex.config.toml')}; session events provide lifecycle reporting, no Claude hooks installed.`)
+  process.exit(0)
+}
+if (agyMode) {
+  const p = platformOf(existsSync(cfgFile) ? JSON.parse(readFileSync(cfgFile, 'utf8')) : {})
+  if (!p.agy) {
+    console.error(`Antigravity 接入目前只支持飞书，这份配置是 ${p.label}`)
+    process.exit(2)
+  }
+  const mcp = {
+    mcpServers: {
+      feishu: {
+        command: process.execPath,
+        args: [join(HERE, 'bridge.mjs')],
+        env: { FEISHU_CHANNEL_CONFIG: cfgFile, FEISHU_CODEX_TOOLS_ONLY: '1' },
+        tools: { reply: { eager: true } },
+      },
+    },
+  }
+  writeFileSync(join(dir, 'agy.mcp_config.json'), JSON.stringify(mcp, null, 2) + '\n')
+  console.log(`node ${JSON.stringify(join(HERE, 'agy.mjs'))} ${JSON.stringify(cfgFile)}`)
+  console.log(`MCP fragment: ${join(dir, 'agy.mcp_config.json')}; merge mcpServers.feishu into workspace .agents/mcp_config.json (team-agy does this automatically).`)
   process.exit(0)
 }
 writeClaudeFiles(cfgFile)
