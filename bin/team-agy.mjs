@@ -80,7 +80,7 @@ async function main() {
   let status = await receiverStatus(lock)
   if (statusOnly) {
     console.log(JSON.stringify(status ?? { online: false }))
-    if (!status?.conversationId || !status.shared) process.exitCode = 1
+    if (!status?.conversationId || !status.shared || status.daemonConnected === false) process.exitCode = 1
     return
   }
   if (status && !status.shared) throw new Error('An independent receiver owns this bot. Stop that receiver before switching.')
@@ -116,11 +116,13 @@ async function main() {
     } finally { closeSync(fd) }
   }
   const deadline = Date.now() + 30000
-  while (!status?.conversationId && Date.now() < deadline) {
+  while ((!status?.conversationId || status.daemonConnected === false) && Date.now() < deadline) {
     await delay(200)
     status = await receiverStatus(lock, freshPid ? 'I' : '')
   }
-  if (!status?.shared || !status.conversationId) throw new Error('Receiver unavailable. Inspect the bot-specific -agy.log in stateDir.')
+  if (!status?.shared || !status.conversationId || status.daemonConnected === false) {
+    throw new Error('Receiver or Feishu daemon unavailable. Inspect the bot-specific -agy.log and .log in stateDir.')
+  }
   if (freshPid && status.pid !== freshPid) throw new Error('Another receiver started concurrently; check team-agy --status')
   console.log('Feishu receiver conversation', status.conversationId)
   if (args.includes('--headless')) return

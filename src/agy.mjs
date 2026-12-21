@@ -21,33 +21,42 @@ const sessionFile = join(P.dir, `${cfg.appId}-agy.json`)
 const RESTART_WINDOW_MS = 30 * 60_000, RESTART_MAX = 5
 const RESTART_BASE_MS = Number(process.env.FEISHU_AGY_RESTART_BASE_MS ?? 5000)
 
-if (process.env.FEISHU_AGY_ALERT) {
-  // 自动重连停下时起的报警进程：经常驻进程的 reply 工具发到 statusChat（没配就发到最近来消息的会话），发完退出
+function sendAlert(text) {
   const saved = existsSync(sessionFile) ? JSON.parse(readFileSync(sessionFile, 'utf8')) : {}
   const chat = cfg.statusChat || saved.lastChat
-  if (!chat) console.error('没有可报告的会话（statusChat 未配、也没收到过消息），只记日志')
-  else {
-    const ok = await new Promise(done => {
-      const c = connect(P.sock)
-      const t = setTimeout(() => { c.destroy(); done(false) }, 10_000)
-      c.on('error', () => { clearTimeout(t); done(false) })
-      c.on('connect', () => c.write(`${JSON.stringify({ t: 'call', id: 1, name: 'reply', args: { chat_id: chat, text: process.env.FEISHU_AGY_ALERT } })}\n`))
-      createInterface({ input: c }).on('error', () => {}).on('line', line => { clearTimeout(t); c.destroy(); done(!JSON.parse(line).result?.isError) })
-    })
-    console.error(ok ? `已报告到 ${chat}` : `报告到 ${chat} 失败`)
+  if (!chat) {
+    console.error('没有可报告的会话（statusChat 未配、也没收到过消息），只记日志')
+    return Promise.resolve(false)
   }
+  return new Promise(done => {
+    const c = connect(P.sock)
+    const t = setTimeout(() => { c.destroy(); done(false) }, 10_000)
+    c.on('error', () => { clearTimeout(t); done(false) })
+    c.on('connect', () => c.write(`${JSON.stringify({ t: 'call', id: 1, name: 'reply', args: { chat_id: chat, text } })}\n`))
+    createInterface({ input: c }).on('error', () => {}).on('line', line => { clearTimeout(t); c.destroy(); done(!JSON.parse(line).result?.isError) })
+  })
+}
+
+if (process.env.FEISHU_AGY_ALERT) {
+  const ok = await sendAlert(process.env.FEISHU_AGY_ALERT)
+  console.error(ok ? '告警已发送到飞书' : '告警发送失败')
   process.exit(1)
 }
 
 const restartDelay = Number(process.env.FEISHU_AGY_RESTART_DELAY_MS ?? 0)
 if (restartDelay > 0) await new Promise(ok => setTimeout(ok, restartDelay))
 
-let lock, readyConversation
+let lock, rpc, link, timer, stopped = false, session
 const lockPath = P.superSock + '-agy'
 async function claim() {
   lock = createServer(socket => {
     const shared = process.env.FEISHU_AGY_SHARED === '1'
-    const reply = extra => socket.end(JSON.stringify({ conversationId: readyConversation, shared, ...extra }))
+    const reply = extra => socket.end(JSON.stringify({
+      conversationId: session?.conversationId,
+      daemonConnected: Boolean(link),
+      shared,
+      ...extra,
+    }))
     socket.on('error', () => {})
     const fallback = setTimeout(() => {
       socket.off('data', request)
@@ -59,10 +68,10 @@ async function claim() {
       const cmd = chunk.toString()
       if (cmd === 'I') return reply({ pid: process.pid })
       if (cmd === 'F') {
-        if (readyConversation) await rpc.smartFocus(readyConversation).catch(() => {})
-        return reply({ focused: Boolean(readyConversation) })
+        if (session?.conversationId) await rpc.smartFocus(session.conversationId).catch(() => {})
+        return reply({ focused: Boolean(session?.conversationId) })
       }
-      if (!shared || !readyConversation || cmd !== 'N') return reply()
+      if (!shared || !link || !session?.conversationId || cmd !== 'N') return reply()
       try {
         await switchConversation()
         reply({ created: true })
@@ -87,7 +96,6 @@ try { await claim() } catch (e) {
   await claim()
 }
 
-let rpc, link, timer, stopped = false, session
 const saved = existsSync(sessionFile) ? JSON.parse(readFileSync(sessionFile, 'utf8')) : {}
 let lastChat = saved.lastChat
 const fresh = process.env.FEISHU_AGY_NEW === '1'
@@ -97,11 +105,29 @@ let bufferedHooks = []
 
 function persist(conversationId = session.conversationId) {
   const tmp = sessionFile + '.tmp'
-  writeFileSync(tmp, JSON.stringify({ conversationId, accepted: [...session.accepted], ...(lastChat ? { lastChat } : {}) }), { mode: 0o600 })
+  writeFileSync(tmp, JSON.stringify({
+    conversationId,
+    accepted: [...session.accepted],
+    acceptedIds: [...session.acceptedIds],
+    ...(lastChat ? { lastChat } : {}),
+  }), { mode: 0o600 })
   renameSync(tmp, sessionFile)
 }
 
 const send = m => link?.write(`${JSON.stringify(m)}\n`)
+
+let lastSuperviseSpawn = 0
+function ensureSupervise(force = false) {
+  const now = Date.now()
+  if (!force && now - lastSuperviseSpawn < 3000) return
+  lastSuperviseSpawn = now
+  spawn(process.execPath, [join(HERE, 'supervise.mjs')], {
+    env: { ...process.env, FEISHU_CHANNEL_CONFIG: resolve(configFile()) },
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  }).unref()
+}
 
 function exit(code) {
   if (stopped) return
@@ -112,6 +138,13 @@ function exit(code) {
   rpc?.close()
   lock?.close()
   process.exit(code)
+}
+
+async function fatal(message) {
+  console.error(`[${new Date().toISOString()}] ${message}`)
+  ensureSupervise(true)
+  await sendAlert(`[Antigravity 接收端] ${cfg.name ?? cfg.appId}：${message}`)
+  exit(2)
 }
 
 function restart(e) {
@@ -168,14 +201,26 @@ if (!projectId) {
   }
 }
 
+function assertProjectMatch(existing) {
+  if (!projectId) return
+  const actual = existing?.metadata?.projectId ?? ''
+  if (actual !== projectId) {
+    const err = new Error(`会话 ${existing?.id} 所属项目不匹配（期望 ${projectId}，实际 ${actual || 'outside-of-project'}，工作目录 ${cwd}）。为防跨工作区串单已停止投递，请用 team-agy --new 重建或修正 agy.conversationId`)
+    err.fatalMismatch = true
+    throw err
+  }
+}
+
 async function openConversation(conversationId) {
   if (conversationId) {
     try {
       const existing = await rpc.getConversation(conversationId)
-      if (existing?.id) return existing
+      if (existing?.id) {
+        assertProjectMatch(existing)
+        return existing
+      }
     } catch (e) {
-      if (attached) throw e
-      // 非固定会话已被删除或不可读时，自动新建
+      if (e.fatalMismatch || attached) throw e
       if (!/not_found|404/i.test(e.message)) throw e
     }
   }
@@ -191,10 +236,12 @@ let conv
 try {
   conv = await openConversation(attached || (fresh ? undefined : saved.conversationId))
 } catch (e) {
-  restart(e)
+  if (e.fatalMismatch) await fatal(e.message)
+  else restart(e)
 }
 
-session = new AgySession(rpc, conv.id, fresh || saved.conversationId === conv.id ? saved.accepted : [])
+const keepHistory = !fresh && saved.conversationId === conv.id
+session = new AgySession(rpc, conv.id, keepHistory ? saved.accepted : [], keepHistory ? saved.acceptedIds : [])
 session.running = isCascadeRunning(conv.state?.runState)
 session.on('accepted', () => persist())
 
@@ -209,10 +256,11 @@ async function switchConversation() {
     if (!link || serial !== session.serial || deliveries || session.running || session.waitingApproval) {
       throw new Error('Receiver busy or offline; check --status')
     }
+    session.accepted.clear()
+    session.acceptedIds.clear()
     persist(next.id)
     session.attach(next.id)
     session.running = isCascadeRunning(next.state?.runState)
-    readyConversation = next.id
     console.log(`Antigravity conversation ${next.id}; state ${sessionFile}`)
   } finally {
     switching = false
@@ -237,9 +285,10 @@ const agyPid = discovered.pid || process.pid
 function dial() {
   if (stopped) return
   const c = connect(P.sock)
-  c.on('error', () => {})
+  c.on('error', () => {
+    if (!stopped) ensureSupervise()
+  })
   c.on('connect', () => {
-    readyConversation = session.conversationId
     link = c
     send({ t: 'hello', claudePid: agyPid, bridgePid: process.pid })
     if (session.running) send({ t: 'hook', event: 'UserPromptSubmit' })
@@ -256,9 +305,16 @@ function dial() {
       if (m.t !== 'push') return
       const wasRunning = session.running
       deliveries++
-      try { await session.accept(m) } finally { deliveries-- }
+      let outcome
+      try { outcome = await session.accept(m) } finally { deliveries-- }
       if (m.meta?.chat_id && m.meta.chat_id !== lastChat) { lastChat = m.meta.chat_id; persist() }
       send({ t: 'ack', pushId: m.pushId })
+      if (outcome?.aborted) {
+        accepting = false
+        bufferedHooks = []
+        send({ t: 'hook', event: 'Stop' })
+        return
+      }
       const confirmation = session.deliveryHook(wasRunning)
       if (confirmation) send(confirmation)
       flushHooks()
@@ -269,8 +325,11 @@ function dial() {
     }
   })
   c.on('close', () => {
-    if (link === c) { link = null; readyConversation = undefined }
-    if (!stopped) setTimeout(dial, 1000)
+    if (link === c) link = null
+    if (!stopped) {
+      ensureSupervise()
+      setTimeout(dial, 1000)
+    }
   })
 }
 
@@ -288,6 +347,6 @@ timer = setInterval(() => {
   }
 }, 500)
 
-spawn(process.execPath, [join(HERE, 'supervise.mjs')], { env: { ...process.env, FEISHU_CHANNEL_CONFIG: resolve(configFile()) }, detached: true, stdio: 'ignore', windowsHide: true }).unref()
+ensureSupervise(true)
 dial()
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => exit(0))

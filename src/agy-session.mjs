@@ -4,6 +4,14 @@ import { agyChannelInput } from './agy-rpc.mjs'
 
 export { deliveryKey }
 
+export const messageIdsOf = m => String(m?.meta?.message_id ?? '').split(',').map(s => s.trim()).filter(Boolean)
+
+/** 合并消息（merged > 1 或含多个 message_id）中每个段落的标题都带自己的 message_id，可按单条 ID 从历史里剥离去重；单条推送的定时/通知或测试合成不同正文但共用同一 message_id 时只按整批 deliveryKey 去重。 */
+export function canDedupeById(m) {
+  const ids = messageIdsOf(m)
+  return ids.length > 1 || Number(m?.meta?.merged ?? 1) > 1
+}
+
 const NON_TOOL_STEPS = new Set([
   'CORTEX_STEP_TYPE_UNSPECIFIED',
   'CORTEX_STEP_TYPE_USER_INPUT',
@@ -44,25 +52,75 @@ export function isCascadeRunning(status = '') {
     || status === 'RUN_STATE_RUNNING'
 }
 
+export function stepTextOf(step) {
+  if (!step || step.type !== 'CORTEX_STEP_TYPE_USER_INPUT') return ''
+  const parts = []
+  if (typeof step.userInput?.userResponse === 'string') parts.push(step.userInput.userResponse)
+  if (Array.isArray(step.userInput?.items)) {
+    for (const item of step.userInput.items) {
+      if (typeof item?.text === 'string') parts.push(item.text)
+    }
+  }
+  return parts.join('\n')
+}
+
 export function stepContainsDelivery(step, key) {
-  if (!step || step.type !== 'CORTEX_STEP_TYPE_USER_INPUT') return false
-  const marker = `[feishu-delivery:${key}]`
-  if (typeof step.userInput?.userResponse === 'string' && step.userInput.userResponse.includes(marker)) return true
-  if (Array.isArray(step.userInput?.items) && step.userInput.items.some(i => typeof i?.text === 'string' && i.text.includes(marker))) return true
-  return false
+  const text = stepTextOf(step)
+  return Boolean(text) && text.includes(`[feishu-delivery:${key}]`)
+}
+
+/** 从一段历史 userInput 文本中提取已投递过的飞书 message_id 集合 */
+export function extractDeliveredMessageIds(text) {
+  if (!text || !text.includes('[feishu-delivery:')) return []
+  const out = []
+  for (const m of text.matchAll(/"message_id"\s*:\s*"([^"]*)"/g)) {
+    for (const id of m[1].split(',').map(s => s.trim()).filter(Boolean)) out.push(id)
+  }
+  return out
+}
+
+/** 若整批消息中只有一部分在历史里投递过，从合并正文中剔除已投递段落，只保留尚未投递的消息 */
+export function filterBatchRemaining(m, alreadyIds) {
+  const ids = messageIdsOf(m)
+  if (!ids.length) return m
+  const remainingIds = ids.filter(id => !alreadyIds.has(id))
+  if (!remainingIds.length) return null
+  if (remainingIds.length === ids.length) return m
+
+  // 合并消息正文每段以 `[<message_id> ...]\n...` 分隔（\n\n 连接）
+  const blocks = String(m.content ?? '').split('\n\n')
+  const keptBlocks = blocks.filter(block => {
+    const match = /^\[([^\s\]]+)/.exec(block)
+    if (!match) return true
+    if (!ids.includes(match[1])) return true
+    return remainingIds.includes(match[1])
+  })
+  return {
+    ...m,
+    content: keptBlocks.join('\n\n'),
+    meta: {
+      ...m.meta,
+      message_id: remainingIds.join(','),
+      merged: String(remainingIds.length),
+    },
+  }
 }
 
 /**
- * Antigravity 会话状态机：串行确认投递、轨迹历史去重、忙时补充（NEXT_INVOCATION）、停止屏障与生命周期事件映射。
+ * Antigravity 会话状态机：串行确认投递、按批次+单条 message_id 双重去重、忙时补充（NEXT_INVOCATION）、
+ * 基于 stopSeq 世代号的并发停止屏障，以及生命周期事件映射。
  */
 export class AgySession extends EventEmitter {
-  constructor(rpc, conversationId, accepted = []) {
+  constructor(rpc, conversationId, accepted = [], acceptedIds = []) {
     super()
     this.rpc = rpc
     this.conversationId = conversationId
     this.accepted = new Set(accepted)
+    this.acceptedIds = new Set(acceptedIds)
     this.running = false
     this.stopped = false
+    this.stopSeq = 0
+    this.pendingDeliveries = 0
     this.waitingApproval = false
     this.activeTools = new Map() // stepIndex -> toolName
     this.waitingSteps = new Set() // stepIndex awaiting user interaction / permission
@@ -108,7 +166,6 @@ export class AgySession extends EventEmitter {
   onUpdate(u) {
     if (!u || (u.conversationId && u.conversationId !== this.conversationId)) return
 
-    // 先处理步骤级工具与审批状态
     const su = u.mainTrajectoryUpdate?.stepsUpdate
     if (su && Array.isArray(su.steps)) {
       const indices = Array.isArray(su.indices) && su.indices.length === su.steps.length
@@ -127,7 +184,7 @@ export class AgySession extends EventEmitter {
         const id = `step-${idx}`
         if (ACTIVE_STEP_STATUSES.has(status)) {
           if (this.stopped) {
-            this.interrupt().catch(e => this.emit('failure', e))
+            this.interrupt({ bump: false }).catch(e => this.emit('failure', e))
             continue
           }
           if (!this.activeTools.has(idx)) {
@@ -142,13 +199,12 @@ export class AgySession extends EventEmitter {
       this.syncApproval()
     }
 
-    // 再处理轮次级忙闲转换
     if (u.status) {
       const nowRunning = isCascadeRunning(u.status)
       if (nowRunning && !this.running) {
         this.running = true
         if (this.stopped) {
-          this.interrupt().catch(e => this.emit('failure', e))
+          this.interrupt({ bump: false }).catch(e => this.emit('failure', e))
           return
         }
         this.hook('UserPromptSubmit')
@@ -167,52 +223,114 @@ export class AgySession extends EventEmitter {
     }
   }
 
-  async historyHasDelivery(key) {
+  /** 扫描历史轨迹：返回 { hasKey, seenIds } */
+  async inspectHistory(key, targetIds) {
     let offset = 0
+    const seenIds = new Set(this.acceptedIds)
+    const needIds = targetIds.filter(id => !seenIds.has(id))
+    let hasKey = false
     for (;;) {
       const res = await this.rpc.getTrajectorySteps(this.conversationId, offset)
       const steps = res?.steps ?? []
-      if (steps.some(s => stepContainsDelivery(s, key))) return true
-      if (steps.length < 50) return false
+      for (const s of steps) {
+        const text = stepTextOf(s)
+        if (!text) continue
+        if (text.includes(`[feishu-delivery:${key}]`)) hasKey = true
+        if (needIds.length) {
+          for (const id of extractDeliveredMessageIds(text)) seenIds.add(id)
+        }
+      }
+      if (hasKey || (needIds.length && needIds.every(id => seenIds.has(id))) || steps.length < 50) {
+        return { hasKey, seenIds }
+      }
       offset += steps.length
     }
   }
 
+  recordAccepted(key, ids) {
+    const added = !this.accepted.has(key)
+    this.accepted.add(key)
+    for (const id of ids) this.acceptedIds.add(id)
+    if (added) this.emit('accepted', key)
+  }
+
+  /**
+   * 投递消息。返回 { key, aborted }：
+   * - aborted=true 表示投递在发起前或发起瞬间被并发「停」作废（不抛错退出进程，由调用方 ack 并保持空闲）
+   */
   accept(m) {
+    const startSeq = this.stopSeq
+    this.pendingDeliveries++
     const task = this.serial.then(async () => {
-      const key = deliveryKey(m)
-      if (this.accepted.has(key)) return key
-      if (this.stopped) throw new Error('停止中，保留消息等待本轮结束')
-      if (await this.historyHasDelivery(key)) {
-        this.accepted.add(key)
-        this.emit('accepted', key)
-        return key
+      try {
+        if (this.stopped || this.stopSeq !== startSeq) {
+          return { key: deliveryKey(m), aborted: true }
+        }
+        const rawKey = deliveryKey(m)
+        const ids = messageIdsOf(m)
+        const byId = canDedupeById(m)
+        if (this.accepted.has(rawKey) || (byId && ids.length && ids.every(id => this.acceptedIds.has(id)))) {
+          this.recordAccepted(rawKey, ids)
+          return { key: rawKey, aborted: false }
+        }
+        const { hasKey, seenIds } = await this.inspectHistory(rawKey, byId ? ids : [])
+        for (const id of seenIds) this.acceptedIds.add(id)
+        if (hasKey) {
+          this.recordAccepted(rawKey, ids)
+          return { key: rawKey, aborted: false }
+        }
+        const effective = byId ? filterBatchRemaining(m, seenIds) : m
+        if (!effective) {
+          this.recordAccepted(rawKey, ids)
+          return { key: rawKey, aborted: false }
+        }
+        if (this.stopped || this.stopSeq !== startSeq) {
+          return { key: rawKey, aborted: true }
+        }
+        const conv = await this.rpc.getConversation(this.conversationId)
+        if (this.stopped || this.stopSeq !== startSeq) {
+          return { key: rawKey, aborted: true }
+        }
+        const busy = isCascadeRunning(conv?.state?.runState)
+        const key = deliveryKey(effective)
+        const effectiveIds = messageIdsOf(effective)
+        this.running = true
+        this.emit('submitting')
+        await this.rpc.sendUserMessage({
+          cascadeId: this.conversationId,
+          text: agyChannelInput(effective, key),
+          clientMessageId: key.slice(0, 36),
+          busy,
+        })
+        this.recordAccepted(rawKey, ids)
+        if (key !== rawKey) this.recordAccepted(key, effectiveIds)
+        // 若 sendUserMessage 飞行途中恰好收到「停」，立即补发一次 cancelInvocation 把刚送进去的轮次停掉
+        if (this.stopped || this.stopSeq !== startSeq) {
+          await this.rpc.cancelInvocation(this.conversationId, { killBackgroundTasks: true }).catch(() => {})
+          return { key, aborted: true }
+        }
+        return { key, aborted: false }
+      } finally {
+        this.pendingDeliveries--
+        if (this.pendingDeliveries === 0 && !this.running) this.stopped = false
       }
-      const conv = await this.rpc.getConversation(this.conversationId)
-      const busy = isCascadeRunning(conv?.state?.runState)
-      if (this.stopped) throw new Error('停止中，未送出')
-      this.running = true
-      this.emit('submitting')
-      await this.rpc.sendUserMessage({
-        cascadeId: this.conversationId,
-        text: agyChannelInput(m, key),
-        clientMessageId: key.slice(0, 36),
-        busy,
-      })
-      this.accepted.add(key)
-      this.emit('accepted', key)
-      return key
     })
     this.serial = task.catch(() => {})
     return task
   }
 
-  async interrupt() {
+  async interrupt({ bump = true } = {}) {
+    if (bump) this.stopSeq++
     this.stopped = true
     if (!this.running) {
       const conv = await this.rpc.getConversation(this.conversationId).catch(() => null)
       if (!isCascadeRunning(conv?.state?.runState)) {
-        this.stopped = false
+        // 若此时没有在途 accept（pendingDeliveries===0），说明会话本就空闲，清掉 stopped 并告知 daemon 标闲清掉 stopFlag；
+        // 若有在途 accept（例如正卡在 inspectHistory），必须保留 stopped=true + 已自增的 stopSeq，等在途 accept 自己走到检查点作废！
+        if (this.pendingDeliveries === 0) {
+          this.stopped = false
+          this.hook('Stop')
+        }
         return
       }
       this.running = true
@@ -228,7 +346,6 @@ export class AgySession extends EventEmitter {
       await Promise.race([ended, timeout])
     } finally {
       this.off('turn-finished', finished)
-      // 若流未及时推 IDLE，主动复核一次会话状态兜底复位
       if (this.running) {
         const after = await this.rpc.getConversation(this.conversationId).catch(() => null)
         if (after?.state?.runState === 'RUN_STATE_IDLE') {

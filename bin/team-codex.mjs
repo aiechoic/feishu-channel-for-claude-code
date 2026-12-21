@@ -42,7 +42,7 @@ async function main() {
   let status = await receiverStatus(lock)
   if (statusOnly) {
     console.log(JSON.stringify(status ?? { online: false }))
-    if (!status?.threadId || !status.shared) process.exitCode = 1
+    if (!status?.threadId || !status.shared || status.daemonConnected === false) process.exitCode = 1
     return
   }
   if (status && !status.shared) throw new Error('An independent receiver owns this bot. Stop that receiver before switching.')
@@ -72,11 +72,11 @@ async function main() {
     } finally { closeSync(fd) }
   }
   const deadline = Date.now() + 30000
-  while (!status?.threadId && Date.now() < deadline) {
+  while ((!status?.threadId || status.daemonConnected === false) && Date.now() < deadline) {
     await delay(200)
     status = await receiverStatus(lock, freshPid ? 'I' : '')
   }
-  if (!status?.shared || !status.threadId) throw new Error('Receiver unavailable. Inspect the bot-specific -codex.log in stateDir.')
+  if (!status?.shared || !status.threadId || status.daemonConnected === false) throw new Error('Receiver or Feishu daemon unavailable. Inspect the bot-specific -codex.log and .log in stateDir.')
   if (freshPid && status.pid !== freshPid) throw new Error('Another receiver started concurrently; check team-codex --status')
   console.log('Feishu receiver thread', status.threadId)
   if (args.includes('--headless')) return

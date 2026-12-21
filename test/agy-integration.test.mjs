@@ -179,3 +179,93 @@ test('Antigravity receiver + real daemon + tools-only MCP: whitelist, busy NEXT_
     }
   }
 })
+
+test('跨工作区保护与守护进程自愈：恢复会话所属 projectId 不匹配时拒绝投递并报警退出；daemon 断连后自动重拉 supervise', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'feishu-agy-guard-'))
+  const folderUri = pathToFileURL(dir).href
+  const fakeAgy = await startFakeAgyServer({
+    projects: [{ id: 'proj_expected', projectResources: { resources: [{ gitFolder: { folderUri } }] } }],
+  })
+  // 预置一个属于 wrong_workspace 的历史会话，并写进 saved session 文件
+  fakeAgy.conversations.set('conv_wrong', {
+    id: 'conv_wrong',
+    projectId: 'wrong_workspace',
+    title: 'Wrong Workspace Conv',
+    model: 'pro',
+    runState: 'RUN_STATE_IDLE',
+    steps: [],
+    timers: [],
+  })
+  const cfgFile = join(dir, 'config.json')
+  const cfg = {
+    appId: 'cli_agy_guard',
+    appSecret: 'test',
+    allow: ['ou_ok'],
+    stateDir: dir,
+    statusChat: 'oc_group',
+    sweepSec: 0,
+    recallPollSec: 0,
+    cardDebounceSec: 0.05,
+    name: 'leader-guard',
+    agy: { address: fakeAgy.address, csrfToken: fakeAgy.csrfToken, cwd: dir },
+  }
+  writeFileSync(cfgFile, JSON.stringify(cfg))
+  writeFileSync(join(dir, 'messages.json'), JSON.stringify([
+    { chat_id: 'oc_group', message_id: 'om_leak', content: 'do not leak to wrong project', msg_type: 'text', sender: { id: 'ou_ok', sender_type: 'user' } },
+  ]))
+  writeFileSync(join(dir, 'cli_agy_guard-seen.txt'), 'om_old')
+  writeFileSync(join(dir, 'cli_agy_guard-agy.json'), JSON.stringify({ conversationId: 'conv_wrong', accepted: [] }))
+
+  const env = {
+    ...process.env,
+    FEISHU_CHANNEL_CONFIG: cfgFile,
+    FEISHU_ADAPTER: join(root, 'test/fake-feishu.mjs'),
+    FAKE: dir,
+    FEISHU_TEST_PROCESS_DIR: dir,
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(join(root, 'test/owned-daemon.mjs')).href}`,
+  }
+  const read = name => existsSync(join(dir, name)) ? readFileSync(join(dir, name), 'utf8') : ''
+  const owned = () => read('owned-processes.jsonl').trim().split('\n').filter(Boolean).map(JSON.parse)
+  const alive = pid => { try { process.kill(pid, 0); return true } catch (e) { if (e.code === 'ESRCH') return false; throw e } }
+
+  let daemon, receiver
+  try {
+    daemon = spawn(process.execPath, [join(root, 'src/daemon.mjs')], { env, stdio: 'ignore', windowsHide: true })
+    await until(() => read('cli_agy_guard.log').includes('入队 om_leak'))
+
+    // 1. 启动指向错误 projectId 历史会话的 receiver：必须退出码 2、发告警、且绝不投递消息
+    const badReceiver = spawn(process.execPath, [join(root, 'src/agy.mjs'), cfgFile], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    const badCode = await new Promise(ok => badReceiver.once('exit', ok))
+    assert.equal(badCode, 2, '项目归属不匹配时立即以退出码 2 终止，不进入重连循环也不投递')
+    assert.equal(fakeAgy.calls.filter(c => c.method === 'SendUserCascadeMessage').length, 0, '0 条消息投递到错误工作区')
+    assert.match(read('sent.txt'), /所属项目不匹配.*proj_expected.*wrong_workspace/)
+
+    // 2. 清掉错误历史后启动正常 receiver，随后杀掉 daemon，验证 receiver 在断连重拨时再次拉起 supervise（次数 > 1）且 daemonConnected 反映真实断连
+    rmSync(join(dir, 'cli_agy_guard-agy.json'), { force: true })
+    receiver = spawn(process.execPath, [join(root, 'src/agy.mjs'), cfgFile], { env: { ...env, FEISHU_AGY_SHARED: '1' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    await until(() => fakeAgy.calls.some(c => c.method === 'SendUserCascadeMessage'))
+    const preventsBefore = owned().filter(r => r.prevented === 'supervise' && r.parent === receiver.pid).length
+    assert.equal(preventsBefore, 1)
+
+    daemon.kill('SIGKILL')
+    await new Promise(ok => daemon.once('exit', ok))
+    // 等 3s 节流窗口过后，receiver 重拨 P.sock 失败会再次触发 ensureSupervise()
+    await until(() => owned().filter(r => r.prevented === 'supervise' && r.parent === receiver.pid).length >= 2, 120)
+
+    const status = await new Promise(ok => {
+      const c = connect(paths(cfg).superSock + '-agy')
+      let raw = ''
+      c.on('data', d => { raw += d })
+      c.on('end', () => ok(JSON.parse(raw)))
+    })
+    assert.equal(status.daemonConnected, false, 'daemon 消失期间状态接口如实报告 daemonConnected=false')
+  } finally {
+    if (receiver && receiver.exitCode === null) receiver.kill('SIGTERM')
+    if (daemon && daemon.exitCode === null) daemon.kill('SIGKILL')
+    await fakeAgy.close()
+    const pids = [...new Set(owned().filter(r => r.pid).map(r => r.pid))]
+    for (const pid of pids) { try { process.kill(pid, 'SIGTERM') } catch {} }
+    await until(() => pids.every(pid => !alive(pid)))
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+  }
+})

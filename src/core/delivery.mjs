@@ -44,9 +44,25 @@ export function install(ctx) {
     if (busy && existsSync(P.stopFlag)) return
     const pool = busy ? S.queue.filter(m => !m.notice || m.urgent) : S.queue
     if (!pool.length) return
-    const chat = pool[0].chat
-    const external = Boolean(pool[0].external)
-    const batch = pool.filter(m => m.chat === chat && Boolean(m.external) === external)
+    let batch
+    if (Array.isArray(S.inflightBatch) && S.inflightBatch.length) {
+      // 上次送出后尚未 ack（例如连接断开或 daemon 重启）：按队列中仍存活的原批次原样重送，不把后来到达的新消息并入同一批，保证接收端 deliveryKey 幂等去重
+      const match = item => pool.find(m => item.message_id ? m.message_id === item.message_id : (m.notice && m.chat === item.chat && m.content === item.content))
+      batch = S.inflightBatch.map(match).filter(Boolean)
+      if (!batch.length) {
+        S.inflightBatch = null
+        save()
+      }
+    }
+    if (!batch?.length) {
+      const chat = pool[0].chat
+      const external = Boolean(pool[0].external)
+      batch = pool.filter(m => m.chat === chat && Boolean(m.external) === external)
+      S.inflightBatch = batch
+      save()
+    }
+    const chat = batch[0].chat
+    const external = Boolean(batch[0].external)
     const first = batch[0]
     const ids = batch.filter(m => !m.notice).map(m => m.message_id)
     const head = m => [m.label ?? m.message_id ?? '系统说明', m.sender_name, m.external && m.sender_id !== m.sender_name ? m.sender_id : '', m.create_time]
@@ -82,8 +98,17 @@ export function install(ctx) {
     if (rt.pushing?.pushId !== pushId) return
     const { batch, busy } = rt.pushing
     rt.pushing = null
+    S.inflightBatch = null
     const sent = new Set(batch)
     S.queue = S.queue.filter(m => !sent.has(m))
+    // 若在途推送期间已收到「停」（doStop 已清空队列并写了 stopFlag），这批在途消息算已作废：不加入 active/delivered，直接补打 stopped 表情
+    if (existsSync(P.stopFlag)) {
+      for (const m of batch) if (!m.notice) ctx.react(m.message_id, 'stopped')
+      log(`送出期间已收到停，作废在途 ${batch.length} 条`)
+      save()
+      ctx.refreshCard()
+      return
+    }
     for (const m of batch) {
       if (m.notice) continue
       S.active.push(m.message_id)

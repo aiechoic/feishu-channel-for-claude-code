@@ -177,6 +177,43 @@ test('忙时送出中到达的消息：确认后接着送，同一会话合并',
   } finally { r.close() }
 })
 
+test('断线重发锁定在途批次：A,B,C 已送出尚未 ack 时连接断开，期间新到 D，重连后先原样重送 A,B,C，确认后再单独送 D', async () => {
+  const r = new Rig()
+  try {
+    await r.startDaemon()
+    await until(() => r.log().includes('常驻进程启动'), '端点就绪')
+    r.add(msg('om_a'), msg('om_b'), msg('om_c'))
+    await until(() => r.file('cli_me-state.json').includes('om_c'), '离线攒齐 A,B,C')
+
+    const c1 = connect(r.sock)
+    const got1 = []
+    createInterface({ input: c1 }).on('line', l => { const m = JSON.parse(l); if (m.t === 'push') got1.push(m) })
+    c1.write(`${JSON.stringify({ t: 'hello', claudePid: 777777, bridgePid: 1 })}\n`)
+    await until(() => got1.length === 1, '首次推出 A,B,C')
+    assert.equal(got1[0].meta.message_id, 'om_a,om_b,om_c')
+
+    // 未发 ack 直接断连，断连期间到达新消息 om_d
+    c1.destroy()
+    await until(() => r.log().includes('桥断开'), '桥断开')
+    r.add(msg('om_d'))
+    await until(() => r.file('cli_me-state.json').includes('om_d'), 'D 入队')
+
+    // 重新连桥
+    const c2 = connect(r.sock)
+    const got2 = []
+    createInterface({ input: c2 }).on('line', l => { const m = JSON.parse(l); if (m.t === 'push') got2.push(m) })
+    c2.write(`${JSON.stringify({ t: 'hello', claudePid: 777778, bridgePid: 2 })}\n`)
+    await until(() => got2.length === 1, '重连后第一次重送')
+    assert.equal(got2[0].meta.message_id, 'om_a,om_b,om_c', '保持原在途批次 A,B,C 不变，不混入 D')
+
+    c2.write(`${JSON.stringify({ t: 'ack', pushId: got2[0].pushId })}\n`)
+    r.hook('UserPromptSubmit')
+    await until(() => got2.length === 2, 'A,B,C 确认唤醒后接着送 D')
+    assert.equal(got2[1].meta.message_id, 'om_d')
+    c2.destroy()
+  } finally { r.close() }
+})
+
 test('忙但心跳超时按闲处理并送出排队的定时', () => rig(async r => {
   r.hook('UserPromptSubmit')
   await tool(r, 'add', { kind: 'once', at: new Date(Date.now() + 100).toISOString(), text: '超时后送' })

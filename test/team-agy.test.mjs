@@ -58,18 +58,24 @@ test('team-agy --help 打用法；多余参数报错', async () => {
   } finally { rmSync(t.root, { recursive: true, force: true }) }
 })
 
-test('team-agy --status：没有接收端时报 online=false 并退出 1；有共享接收端时报 conversationId', async () => {
+test('team-agy --status：没有接收端时报 online=false 并退出 1；daemon 未连接时退出 1；均正常时报 conversationId 且退出 0', async () => {
   const t = setup()
-  let server
+  let server, serverOfflineDaemon
   try {
     let r = await run(t, ['--status'])
     assert.equal(r.status, 1, r.stderr)
     assert.deepEqual(JSON.parse(r.stdout), { online: false })
-    server = await fakeReceiver(t.lock, { conversationId: 'conv-1', shared: true })
+    serverOfflineDaemon = await fakeReceiver(t.lock, { conversationId: 'conv-1', daemonConnected: false, shared: true })
+    r = await run(t, ['--status'])
+    assert.equal(r.status, 1, 'daemon 未连上时 --status 必须退出 1 暴露故障')
+    await new Promise(ok => serverOfflineDaemon.close(ok))
+    serverOfflineDaemon = null
+    server = await fakeReceiver(t.lock, { conversationId: 'conv-1', daemonConnected: true, shared: true })
     r = await run(t, ['--status'])
     assert.equal(r.status, 0, r.stderr)
-    assert.deepEqual(JSON.parse(r.stdout), { conversationId: 'conv-1', shared: true })
+    assert.deepEqual(JSON.parse(r.stdout), { conversationId: 'conv-1', daemonConnected: true, shared: true })
   } finally {
+    serverOfflineDaemon?.close()
     server?.close()
     rmSync(t.root, { recursive: true, force: true })
   }

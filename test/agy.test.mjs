@@ -5,10 +5,10 @@ import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 import { AgyRpc, discoverLanguageServer, normalizeFolderPath, uriToNormalizedPath } from '../src/agy-rpc.mjs'
-import { AgySession, deliveryKey, stepToolName } from '../src/agy-session.mjs'
+import { AgySession, deliveryKey, filterBatchRemaining, stepToolName } from '../src/agy-session.mjs'
 import { startFakeAgyServer } from './fake-agy-server.mjs'
 
-const message = (content = 'one') => ({ pushId: 'p1', content, meta: { chat_id: 'oc_example', message_id: 'om_example' } })
+const message = (content = 'one', id = 'om_example') => ({ pushId: 'p1', content, meta: { chat_id: 'oc_example', message_id: id } })
 
 test('discoverLanguageServer: hub_*.json filters dead PIDs, prefers hub subclientType', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-discover-'))
@@ -51,7 +51,7 @@ test('resolveProjectId matches encoded Windows and POSIX file:// URIs', async ()
 
 test('AgySession: idle delivery, busy NEXT_INVOCATION steer, history deduplication, stop barrier and approval mapping', async () => {
   const m1 = message('first')
-  const fake = await startFakeAgyServer({ existingDeliveryKey: deliveryKey(message('already-there')) })
+  const fake = await startFakeAgyServer({ existingDeliveryKey: deliveryKey(message('already-there', 'om_existing')) })
   const rpc = new AgyRpc({ address: fake.address, csrfToken: fake.csrfToken })
   const s = new AgySession(rpc, 'conv_existing')
   const hooks = [], approvals = []
@@ -60,7 +60,7 @@ test('AgySession: idle delivery, busy NEXT_INVOCATION steer, history deduplicati
   s.attach('conv_existing')
   try {
     // 已在轨迹历史中的消息直接确认，不重发 SendUserCascadeMessage
-    await s.accept(message('already-there'))
+    await s.accept(message('already-there', 'om_existing'))
     assert.equal(fake.calls.filter(c => c.method === 'SendUserCascadeMessage').length, 0)
 
     // 闲时发送：不带 NEXT_INVOCATION
@@ -73,8 +73,8 @@ test('AgySession: idle delivery, busy NEXT_INVOCATION steer, history deduplicati
     await s.accept({ ...m1, pushId: 'retry' })
     assert.equal(fake.calls.filter(c => c.method === 'SendUserCascadeMessage').length, 1)
 
-    // 忙时发送：带 MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION + continueExecution
-    await s.accept(message('busy follow-up'))
+    // 忙时发送（新 message_id）：带 MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION + continueExecution
+    await s.accept(message('busy follow-up', 'om_followup'))
     const secondSend = fake.calls.filter(c => c.method === 'SendUserCascadeMessage')[1]
     assert.equal(secondSend.params.deliveryStrategy, 'MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION')
     assert.equal(secondSend.params.continueExecution, true)
@@ -135,5 +135,81 @@ test('setup --agy emits isolated agy.mcp_config.json with tools-only mode and ea
     assert.match(r.stdout, /agy\.mjs/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('并发停止竞态：投递尚在查询历史轨迹时收到 interrupt，不会提前清掉停止屏障、不发出 SendUserCascadeMessage', async () => {
+  const fake = await startFakeAgyServer()
+  const rpc = new AgyRpc({ address: fake.address, csrfToken: fake.csrfToken })
+  const origSteps = rpc.getTrajectorySteps.bind(rpc)
+  let releaseSteps
+  let blockOnce = true
+  const stepsBlocked = new Promise(ok => {
+    rpc.getTrajectorySteps = async (...a) => {
+      if (blockOnce) {
+        blockOnce = false
+        ok()
+        await new Promise(r => { releaseSteps = r })
+      }
+      return origSteps(...a)
+    }
+  })
+  const s = new AgySession(rpc, 'conv_existing')
+  try {
+    const accepting = s.accept(message('should be aborted'))
+    await stepsBlocked
+    // 此时会话尚未 running，收到远程「停」
+    await s.interrupt()
+    releaseSteps()
+    const res = await accepting
+    assert.equal(res.aborted, true, '在途投递被并发停止作废')
+    assert.equal(fake.calls.filter(c => c.method === 'SendUserCascadeMessage').length, 0, '不向会话发送已停止的任务')
+    assert.equal(s.stopped, false, '在途投递收尾后自动解除停止屏障，不卡死后续新消息')
+
+    // 下一条新指令可正常送达
+    const next = await s.accept(message('fresh task', 'om_fresh'))
+    assert.equal(next.aborted, false)
+    assert.equal(fake.calls.filter(c => c.method === 'SendUserCascadeMessage').length, 1)
+  } finally {
+    s.detach()
+    rpc.close()
+    await fake.close()
+  }
+})
+
+test('逐条 message_id 去重：A,B,C 已落地但未 ack，断线后收到 A,B,C,D 合并批次时只投递 D', async () => {
+  const fake = await startFakeAgyServer()
+  const rpc = new AgyRpc({ address: fake.address, csrfToken: fake.csrfToken })
+  const s1 = new AgySession(rpc, 'conv_existing')
+  try {
+    const batch1 = {
+      pushId: 'p1',
+      content: '[om_a u 10:00]\nalpha\n\n[om_b u 10:01]\nbeta\n\n[om_c u 10:02]\ngamma',
+      meta: { chat_id: 'oc_g', message_id: 'om_a,om_b,om_c', merged: '3' },
+    }
+    await s1.accept(batch1)
+    assert.equal(fake.calls.filter(c => c.method === 'SendUserCascadeMessage').length, 1)
+
+    // 模拟接收端重启且本地状态丢失，daemon 合并了新消息 om_d 重新推来 A,B,C,D
+    const s2 = new AgySession(rpc, 'conv_existing')
+    const batch2 = {
+      pushId: 'p2',
+      content: '[om_a u 10:00]\nalpha\n\n[om_b u 10:01]\nbeta\n\n[om_c u 10:02]\ngamma\n\n[om_d u 10:03]\ndelta',
+      meta: { chat_id: 'oc_g', message_id: 'om_a,om_b,om_c,om_d', merged: '4' },
+    }
+    const filtered = filterBatchRemaining(batch2, new Set(['om_a', 'om_b', 'om_c']))
+    assert.equal(filtered.meta.message_id, 'om_d')
+    assert.doesNotMatch(filtered.content, /alpha|beta|gamma/)
+    assert.match(filtered.content, /delta/)
+
+    await s2.accept(batch2)
+    const sends = fake.calls.filter(c => c.method === 'SendUserCascadeMessage')
+    assert.equal(sends.length, 2)
+    assert.doesNotMatch(sends[1].params.items[0].text, /om_a|alpha|beta|gamma/, '前三条不再重复投递')
+    assert.match(sends[1].params.items[0].text, /om_d[\s\S]*delta/, '只投递新增的第四条')
+  } finally {
+    s1.detach()
+    rpc.close()
+    await fake.close()
   }
 })
