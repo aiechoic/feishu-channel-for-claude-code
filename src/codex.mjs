@@ -100,7 +100,7 @@ let accepting = false
 let bufferedHooks = []
 function persist(threadId = session.threadId) {
   const tmp = sessionFile + '.tmp'
-  writeFileSync(tmp, JSON.stringify({ threadId, accepted: [...session.accepted], ...(lastChat ? { lastChat } : {}) }), { mode: 0o600 })
+  writeFileSync(tmp, JSON.stringify({ threadId, accepted: [...session.accepted], acceptedIds: [...session.acceptedIds], ...(lastChat ? { lastChat } : {}) }), { mode: 0o600 })
   renameSync(tmp, sessionFile)
 }
 const send = m => link?.write(`${JSON.stringify(m)}\n`)
@@ -177,10 +177,12 @@ if ((rpcArgs ?? ['app-server', 'proxy']).includes('proxy')) {
   const root = proc.info(commandRoot)
   if (!root || !/^codex(?:\.exe)?$/i.test(root.name) || !root.cmd.includes('app-server')) throw new Error('无法验证共享 Codex daemon 的进程归属')
 }
-session = new CodexSession(rpc, thread.id, fresh || saved.threadId === thread.id ? saved.accepted : [], new CodexCommands(proc, commandRoot, process.platform, Date.now, {
+const keepHistory = !fresh && saved.threadId === thread.id
+session = new CodexSession(rpc, thread.id, keepHistory ? saved.accepted : [], new CodexCommands(proc, commandRoot, process.platform, Date.now, {
   threadId: thread.id,
   report: message => console.log(`Codex command cleanup: ${message}`),
-}))
+}), keepHistory ? saved.acceptedIds : [])
+session.invalidated = () => existsSync(P.stopFlag)
 readyThread = thread.id
 session.on('killed', ids => console.log(`Codex command cleanup: killed ${ids.join(' ')}`))
 session.turnId = thread.turns?.findLast(t => t.status === 'inProgress')?.id ?? null
@@ -197,6 +199,8 @@ async function switchThread() {
     if (!link || serial !== session.serial || deliveries || session.turnId || session.waitingApproval) {
       throw new Error('Receiver busy or offline; check --status')
     }
+    session.accepted.clear()
+    session.acceptedIds.clear()
     persist(next.id)
     session.threadId = next.id
     session.commands.threadId = next.id
@@ -249,7 +253,20 @@ function dial() {
       if (m.t !== 'push') return
       const previousTurn = session.turnId
       deliveries++
-      try { await session.accept(m) } finally { deliveries-- }
+      let outcome
+      try {
+        outcome = await session.accept(m)
+      } catch (error) {
+        if (error.code !== 'DELIVERY_STOPPED') throw error
+        outcome = null
+      } finally { deliveries-- }
+      if (outcome === null) {
+        // 用户作废的压缩重试不唤醒旧指令，也不让接收端因停止而退出。
+        accepting = false
+        bufferedHooks = []
+        if (!session.turnId) send({ t: 'hook', event: 'Stop' })
+        return
+      }
       if (m.meta?.chat_id && m.meta.chat_id !== lastChat) { lastChat = m.meta.chat_id; persist() }
       // RPC 接受投递后先确认，再仅为新轮次发送唤醒 hook。
       send({ t: 'ack', pushId: m.pushId })

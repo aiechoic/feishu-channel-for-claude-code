@@ -68,6 +68,14 @@ async function refreshTools(c) {
   }
 }
 
+let lastSuperviseSpawn = 0
+function ensureSupervise(force = false) {
+  const now = Date.now()
+  if (!force && now - lastSuperviseSpawn < 3000) return
+  lastSuperviseSpawn = now
+  spawn(process.execPath, [join(HERE, 'supervise.mjs')], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+}
+
 function dial() {
   const c = connect(sock)
   c.on('connect', () => {
@@ -90,9 +98,10 @@ function dial() {
       waiting.delete(m.id)
     }
   })
-  c.on('error', () => {})
+  c.on('error', () => ensureSupervise())
   c.on('close', () => {
     if (link === c) link = null
+    ensureSupervise()
     setTimeout(dial, 1000)
   })
 }
@@ -149,7 +158,7 @@ process.stdin.on('close', exit)
 
 mcp.oninitialized = () => {
   mkdirSync(P.dir, { recursive: true })
-  spawn(process.execPath, [join(HERE, 'supervise.mjs')], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+  ensureSupervise(true)
   dial()
 }
 await mcp.connect(new StdioServerTransport())

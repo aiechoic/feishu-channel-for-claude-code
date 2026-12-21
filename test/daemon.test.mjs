@@ -249,7 +249,7 @@ for (const mode of ['disconnect','timeout','recall','stop']) test('ACK 后未唤
       assert.equal(retry.meta.message_id,'om_d')
       return
     }
-    assert.equal(retry.meta.message_id,mode==='recall'?'om_b,om_c':'om_a,om_b,om_c',r.log())
+    assert.equal(retry.meta.message_id,mode==='recall'?'om_b,om_c':'om_a,om_b,om_c')
     assert.ok(retry.retryKeys.includes(key))
     const submitted=[]
     const rpc=new EventEmitter()

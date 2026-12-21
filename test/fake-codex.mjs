@@ -19,7 +19,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       notify('item/completed', { item: { id: 'during-compact', type: 'commandExecution' } })
     }, 100)
   }
-  if (m.method === 'turn/steer' && Date.now() < compactUntil) {
+  if (m.method === 'turn/steer' && (Date.now() < compactUntil || JSON.stringify(m.params.input).includes('om_abort_compact'))) {
     send({ id: m.id, error: { code: -32600, message: 'cannot steer a compact turn' } })
     return
   }

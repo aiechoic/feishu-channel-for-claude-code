@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { deliveryKey } from '../delivery-key.mjs'
+import { deliveryKey, renderParts } from '../delivery-key.mjs'
 // 送达：闲时把队列里同一会话的消息合并成一条，经桥（bridge.mjs）送出，桥确认后出队。
 // 忙时发送者的消息也立刻送，Claude Code 在下一次工具调用前后带进这一轮（标成外部内容）；说明、定时和停止标记在时等闲。
 // 会话没就绪时 Claude Code 会静默丢掉通知，所以送出后等到 hook 才算唤醒，等不到退回队列重发。
@@ -71,12 +71,17 @@ export function install(ctx) {
     }
     const chat = batch[0].chat
     const external = Boolean(batch[0].external)
-    const first = batch[0]
     const ids = batch.filter(m => !m.notice).map(m => m.message_id)
     const head = m => [m.label ?? m.message_id ?? '系统说明', m.sender_name, m.external && m.sender_id !== m.sender_name ? m.sender_id : '', m.create_time]
-    const content = batch.length === 1
-      ? clip(first.content)
-      : batch.map(m => `[${head(m).filter(Boolean).join(' ')}]\n${clip(m.content)}`).join('\n\n')
+    const parts = batch.map(m => ({
+      id: m.notice ? null : m.message_id, content: clip(m.content), head: head(m).filter(Boolean).join(' '),
+      meta: {
+        chat_type: m.chat_type ?? 'group', sender_id: m.sender_id ?? 'system',
+        sender_name: m.sender_name ?? PLATFORM.label + ' channel', sender_type: m.sender_type ?? 'system',
+        msg_type: m.msg_type ?? 'text', create_time: m.create_time ?? '',
+      },
+    }))
+    const content = renderParts(parts)
     const noticeIds = batch.filter(m => m.notice).map(m => m.noticeId)
     const key = deliveryKey({ meta: { chat_id: chat, message_id: ids.join(',') }, content, noticeIds })
     // 撤回会缩小批次；旧批次若已落历史，其余成员也已送达。
@@ -90,18 +95,13 @@ export function install(ctx) {
       ctx.setBusy('送出消息')
     }
     rt.bridge.sock.write(`${JSON.stringify({
-      t: 'push', noticeIds, retryKeys,
+      t: 'push', parts, noticeIds, retryKeys,
       pushId: rt.pushing.pushId,
       content,
       meta: {
         chat_id: chat,
-        chat_type: first.chat_type ?? 'group',
+        ...parts[0].meta,
         message_id: ids.join(','),
-        sender_id: first.sender_id ?? 'system',
-        sender_name: first.sender_name ?? `${PLATFORM.label} channel`,
-        sender_type: first.sender_type ?? 'system',
-        msg_type: first.msg_type ?? 'text',
-        create_time: first.create_time ?? '',
         merged: String(batch.length),
         ...(external ? { trust: 'external' } : {}),
         ...(rt.wakeTries && !busy ? { retry: String(rt.wakeTries) } : {}),
