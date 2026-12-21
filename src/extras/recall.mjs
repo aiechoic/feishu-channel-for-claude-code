@@ -86,6 +86,13 @@ export function install(ctx) {
     }
     const d = S.delivered[id]
     if (!d) return
+    if (rt.waking) {
+      rt.waking.batch = rt.waking.batch.filter(m => m.message_id !== id)
+      if (!rt.waking.batch.length) {
+        clearTimeout(rt.waking.timer)
+        rt.waking = null
+      }
+    }
     const running = S.busy && S.active.includes(id) && !d.external // 外部发送者撤回不打断这一轮
     delete S.delivered[id]
     delete S.reactions[id]

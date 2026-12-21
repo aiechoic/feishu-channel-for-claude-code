@@ -206,6 +206,69 @@ test('外部观察消息在 ACK 前撤回不触发停止，保留当前任务', 
   } finally { r.close() }
 })
 
+for (const mode of ['disconnect','timeout','recall','stop']) test('ACK 后未唤醒：'+mode, async () => {
+  const r = new Rig({ wakeTimeoutSec: mode === 'timeout' ? 0.8 : 15, recallPollSec: 0 })
+  const pushes = []
+  const state = () => JSON.parse(r.file('cli_me-state.json'))
+  const attach = pid => {
+    const c = r.link = connect(r.sock)
+    createInterface({input:c}).on('line', line => {
+      const m = JSON.parse(line)
+      if (m.t === 'push') pushes.push(m)
+    })
+    c.write(JSON.stringify({t:'hello',claudePid:pid,bridgePid:1})+'\n')
+    return m => c.write(JSON.stringify(m)+'\n')
+  }
+  try {
+    await r.startDaemon()
+    r.add(msg('om_a'),msg('om_b'),msg('om_c'))
+    await until(()=>state().queue.length===3,'queued')
+    let send = attach(777771)
+    await until(()=>pushes.length===1,'pushed')
+    const key = deliveryKey(pushes[0])
+    send({t:'ack',pushId:pushes[0].pushId})
+    await until(()=>state().active.includes('om_a'),'ack saved')
+    if (mode==='recall') {
+      writeFileSync(join(r.dir,'recall'),'om_a')
+      await until(()=>!state().delivered.om_a,'recalled')
+    }
+    if (mode==='stop') {
+      r.add(msg('om_stop','ou_ok',{content:'停'}))
+      await until(()=>state().schedulesPaused,'stopped')
+    }
+    if (mode!=='timeout') {
+      r.link.destroy()
+      await until(()=>r.log().includes('桥断开'),'disconnected')
+    }
+    r.add(msg('om_d'))
+    await until(()=>state().queue.some(m=>m.message_id==='om_d'),'new arrival')
+    if (mode!=='timeout') send=attach(777772)
+    await until(()=>pushes.length===2,'next push')
+    const retry=pushes[1]
+    if (mode==='stop') {
+      assert.equal(retry.meta.message_id,'om_d')
+      return
+    }
+    assert.equal(retry.meta.message_id,mode==='recall'?'om_b,om_c':'om_a,om_b,om_c',r.log())
+    assert.ok(retry.retryKeys.includes(key))
+    const submitted=[]
+    const rpc=new EventEmitter()
+    rpc.request=async (method,p)=>{
+      if(method==='thread/read')return {thread:{turns:[{items:[{type:'userMessage',content:[{type:'text',text:'[feishu-delivery:'+key+']'}]}]}]}}
+      assert.equal(method,'turn/start')
+      submitted.push(JSON.parse(p.input[0].text.split('\n')[2]).message_id)
+      return {turn:{id:'next'}}
+    }
+    const session=new CodexSession(rpc,'thread',[key])
+    await session.accept(retry)
+    send({t:'ack',pushId:retry.pushId})
+    send({t:'hook',event:'UserPromptSubmit'})
+    await until(()=>pushes.length===3,'new message')
+    await session.accept(pushes[2])
+    assert.deepEqual(submitted,['om_d'])
+  } finally { r.close() }
+})
+
 for (const mode of ['reconnect','restart','recall','stop']) test(mode + ' 断线重发锁定在途批次：A,B,C 已送出尚未 ack 时连接断开，期间新到 D，重连后先原样重送 A,B,C，确认后再单独送 D', async () => {
   const r = new Rig()
   try {
@@ -833,8 +896,9 @@ test('唤醒重发到上限停发：消息留在队列、日志和卡片报警�
   assert.match(r.file('cli_me-state.json'), /om_1/, '消息留在队列')
   r.hook('PreToolUse', { tool_name: 'Read' }) // 会话有动静：忙时送出
   await until(() => r.log().includes('恢复送出（排队 2 条）'), '恢复')
-  await until(() => r.pushes.length === 4, '恢复后送出')
-  assert.equal(r.pushes[3].meta.message_id, 'om_1,om_2')
+  await until(() => r.pushes.length === 5, '恢复后原批重试、新到消息另送')
+  assert.deepEqual(r.pushes.slice(3).map(m => m.meta.message_id), ['om_1', 'om_2'])
+  assert.ok(r.pushes[3].retryKeys.includes(deliveryKey(r.pushes[0])))
   await until(() => !r.file('card.txt').split('\n').filter(Boolean).at(-1).includes('会话一直没唤醒'), '卡片报警撤下')
 }, { wakeTimeoutSec: 0.05, wakeRetryMax: 3 }))
 

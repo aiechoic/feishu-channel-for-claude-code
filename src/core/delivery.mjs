@@ -18,7 +18,7 @@ export function install(ctx) {
   rt.pushing = null
   /** 忙时送出、不含白名单消息（只有外部发送者的消息或说明）的批数；它们进会话时触发的 UserPromptSubmit 不解除定时暂停 */
   rt.plainInjected = 0
-  rt.waking = null // { batch, timer }：已送出、等会话唤醒
+  rt.waking = null // { batch, keys, timer }：已送出、等会话唤醒
   rt.wakeTries = 0
   let wakeHalted = false // 连续 WAKE_RETRY_MAX 次没唤醒：闲时不再送，等 hook 或新会话
 
@@ -35,6 +35,12 @@ export function install(ctx) {
 
   function clip(text) {
     return text.length <= CLIP ? text : `${text.slice(0, CLIP)} …[已截断，${PLATFORM.fullTextHint}]`
+  }
+
+  function batchRefs(batch, keys) {
+    const refs = batch.map(m => m.notice ? { notice: true, noticeId: m.noticeId } : { message_id: m.message_id })
+    if (refs.length) refs[0].keys = keys
+    return refs.length ? refs : null
   }
 
   /** 闲时：队首会话的排队（含说明、定时）合并送出，等 hook 确认唤醒；外部发送者的消息单独成一批，不和白名单的混。
@@ -76,8 +82,7 @@ export function install(ctx) {
     // 撤回会缩小批次；旧批次若已落历史，其余成员也已送达。
     const retryKeys = S.inflightBatch?.[0]?.keys ?? []
     const keys = retryKeys.includes(key) ? retryKeys : [...retryKeys, key]
-    S.inflightBatch = batch.map(m => m.notice ? { notice: true, noticeId: m.noticeId } : { message_id: m.message_id })
-    S.inflightBatch[0].keys = keys
+    S.inflightBatch = batchRefs(batch, keys)
     save()
     rt.pushing = { batch, busy, pushId: randomUUID() }
     if (!busy) {
@@ -107,6 +112,7 @@ export function install(ctx) {
   function onAck(pushId) {
     if (rt.pushing?.pushId !== pushId) return
     const { batch, busy } = rt.pushing
+    const keys = S.inflightBatch?.[0]?.keys ?? []
     rt.pushing = null
     S.inflightBatch = null
     const sent = new Set(batch)
@@ -133,9 +139,9 @@ export function install(ctx) {
     save()
     log(`${busy ? '忙时送出' : '已送出'} ${batch.length} 条：${batch.map(m => (m.notice ? '说明' : `${m.message_id}（创建→送出 ${ago(m.createMs)}ms）`)).join(' ')}`)
     ctx.refreshCard()
-    if (busy) return deliver()
+    if (busy || !batch.length) return deliver()
     const wait = Math.min(WAKE_TIMEOUT_MS * 2 ** rt.wakeTries, WAKE_TIMEOUT_MAX_MS)
-    rt.waking = { batch, timer: setTimeout(notWoken, wait) }
+    rt.waking = { batch, keys, timer: setTimeout(notWoken, wait) }
     rt.waking.timer.unref()
   }
 
@@ -149,12 +155,16 @@ export function install(ctx) {
 
   /** 通知被静默丢弃：退回队首重发。若其实收到了只是没触发 hook，会多送一次，meta.retry 标明，按 message_id 去重 */
   function notWoken() {
-    const { batch } = rt.waking
+    if (!rt.waking) return
+    const { batch, keys, timer } = rt.waking
+    clearTimeout(timer)
     rt.waking = null
     rt.wakeTries++
     const ids = new Set(batch.map(m => m.message_id))
     S.active = S.active.filter(id => !ids.has(id))
     for (const id of ids) delete S.delivered[id]
+    // ACK 后未唤醒仍是同一次投递。保留原批次的历史键，后来到达的消息另送。
+    S.inflightBatch = batchRefs(batch, keys)
     S.queue.unshift(...batch)
     batch.filter(m => !m.notice).forEach(m => ctx.react(m.message_id, 'queued'))
     if (rt.wakeTries >= WAKE_RETRY_MAX) {
