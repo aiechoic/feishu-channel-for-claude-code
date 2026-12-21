@@ -4,6 +4,7 @@ import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } f
 export function loadState(file) {
   const S = {
     queue: [], // 待送消息；notice 为常驻进程自己生成的说明
+    inflightBatch: null, // 已送出未收到 ack 的队首批次（[item, ...]）：断线或重启重试时锁定原批次，不与后来消息混批
     active: [], // 送达后正在处理的 message_id
     delivered: {}, // message_id → { chat, at }，撤回轮询用
     reactions: {}, // message_id → { kind, id }
@@ -20,7 +21,13 @@ export function loadState(file) {
   const save = () => {
     const tmp = `${file}.tmp`
     writeFileSync(tmp, JSON.stringify(S))
-    renameSync(tmp, file)
+    // Windows 读者短暂占用目标会让替换报 EPERM；只重试原子替换，不删除原文件。
+    for (let attempt = 0; ; attempt++) {
+      try { renameSync(tmp, file); break } catch (e) {
+        if (process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code) || attempt >= 5) throw e
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2 ** attempt)
+      }
+    }
   }
   return { S, save }
 }

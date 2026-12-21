@@ -9,6 +9,7 @@ import { configFile, HERE, paths, readConfig } from './common.mjs'
 import { CodexRpc } from './codex-rpc.mjs'
 import { CodexSession } from './codex-session.mjs'
 import { CodexCommands } from './codex-proc.mjs'
+import { recovery } from './codex-recovery.mjs'
 import proc from './proc.mjs'
 import { platformOf } from './platform.mjs'
 
@@ -49,13 +50,13 @@ if (restartDelay > 0) {
     try { execFileSync(cfg.codex?.command ?? 'codex', ['app-server', 'daemon', 'start'], { encoding: 'utf8', windowsHide: true, timeout: 60_000 }) } catch (e) { console.error(`codex app-server daemon start 失败：${e.message}`) }
   }
 }
-let lock, readyThread
+let lock, readyThread, link, timer, stopped = false, session
 // 沿用 supervise 的状态命名空间，第二个接收端不能接管桥接。
 const lockPath = P.superSock + '-codex'
 async function claim() {
   lock = createServer(socket => {
     const shared = process.env.FEISHU_CODEX_SHARED === '1'
-    const reply = extra => socket.end(JSON.stringify({ threadId: readyThread, shared, ...extra }))
+    const reply = extra => socket.end(JSON.stringify({ threadId: readyThread, daemonConnected: Boolean(link), feishuConnected: existsSync(P.kicked) ? false : null, shared, ...extra }))
     socket.on('error', () => {})
     // 旧启动器只连接、不写数据。新建请求用单字节 N，普通查询保持原响应格式。
     const fallback = setTimeout(() => {
@@ -66,7 +67,7 @@ async function claim() {
     async function request(chunk) {
       clearTimeout(fallback)
       if (chunk.toString() === 'I') return reply({ pid: process.pid })
-      if (!shared || !readyThread || chunk.toString() !== 'N') return reply()
+      if (!shared || !link || !readyThread || chunk.toString() !== 'N') return reply()
       try {
         await switchThread()
         reply({ created: true })
@@ -94,7 +95,7 @@ const fresh = process.env.FEISHU_CODEX_NEW === '1'
 delete process.env.FEISHU_CODEX_NEW
 const rpcArgs = process.env.FEISHU_CODEX_SHARED === '1' ? ['app-server', 'proxy'] : cfg.codex?.args
 const rpc = new CodexRpc(cfg.codex?.command ?? 'codex', rpcArgs)
-let link, timer, stopped = false, session, lastChat = saved.lastChat
+let lastChat = saved.lastChat
 let accepting = false
 let bufferedHooks = []
 function persist(threadId = session.threadId) {
@@ -103,6 +104,7 @@ function persist(threadId = session.threadId) {
   renameSync(tmp, sessionFile)
 }
 const send = m => link?.write(`${JSON.stringify(m)}\n`)
+const ensureSupervise = recovery(P, resolve(configFile()), () => !stopped && !link)
 function exit(code) {
   if (stopped) return
   stopped = true
@@ -179,6 +181,7 @@ session = new CodexSession(rpc, thread.id, fresh || saved.threadId === thread.id
   threadId: thread.id,
   report: message => console.log(`Codex command cleanup: ${message}`),
 }))
+readyThread = thread.id
 session.on('killed', ids => console.log(`Codex command cleanup: killed ${ids.join(' ')}`))
 session.turnId = thread.turns?.findLast(t => t.status === 'inProgress')?.id ?? null
 session.on('accepted', () => persist())
@@ -224,7 +227,9 @@ console.log(`Codex thread ${thread.id}; state ${sessionFile}`)
 function dial() {
   if (stopped) return
   const c = connect(P.sock)
-  c.on('error', () => {})
+  c.on('error', () => {
+    if (!stopped) ensureSupervise()
+  })
   c.on('connect', () => {
     readyThread = session.threadId
     link = c
@@ -258,7 +263,13 @@ function dial() {
       exit(1)
     }
   })
-  c.on('close', () => { if (link === c) { link = null; readyThread = undefined }; if (!stopped) setTimeout(dial, 1000) })
+  c.on('close', () => {
+    if (link === c) link = null
+    if (!stopped) {
+      ensureSupervise()
+      setTimeout(dial, 1000)
+    }
+  })
 }
 let lastStop = '', lastHeartbeat = 0
 timer = setInterval(() => {
@@ -273,6 +284,6 @@ timer = setInterval(() => {
     session.heartbeat()
   }
 }, 500)
-spawn(process.execPath, [join(HERE, 'supervise.mjs')], { env: { ...process.env, FEISHU_CHANNEL_CONFIG: resolve(configFile()) }, detached: true, stdio: 'ignore', windowsHide: true }).unref()
+ensureSupervise()
 dial()
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => exit(0))

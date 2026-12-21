@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto'
+import { deliveryKey, matchesDelivery } from './delivery-key.mjs'
 import { EventEmitter } from 'node:events'
 import { channelInput } from './codex-rpc.mjs'
 
-export const deliveryKey = m => createHash('sha256').update(JSON.stringify([m.meta.chat_id, m.meta.message_id, m.content])).digest('hex')
+export { deliveryKey }
 
 /** 串行确认投递、停止屏障和生命周期转换，不依赖传输方式。 */
 export class CodexSession extends EventEmitter {
@@ -63,7 +63,8 @@ export class CodexSession extends EventEmitter {
   accept(m) {
     const task = this.serial.then(async () => {
       const key = deliveryKey(m)
-      if (this.accepted.has(key)) return key
+      const keys = [key, ...(m.retryKeys ?? [])]
+      if (keys.some(k => this.accepted.has(k))) return key
       if (this.stopped) throw new Error('停止中，保留消息等待本轮结束')
       const input = channelInput(m, key)
       let deferred = false
@@ -71,7 +72,7 @@ export class CodexSession extends EventEmitter {
         // 压缩拒绝明确表示未接收；等待后重新读取轮次和历史，不能盲重发。
         if (deferred && this.stopped) { await this.waitForTurn(this.turnId); continue }
         // 通知之后轮次可能已结束，投递前重新读取当前状态。
-        const containsDelivery = t => t.items?.some(i => i.type === 'userMessage' && i.content?.some(c => c.type === 'text' && c.text.includes(`[feishu-delivery:${key}]`)))
+        const containsDelivery = t => t.items?.some(i => i.type === 'userMessage' && i.content?.some(c => c.type === 'text' && matchesDelivery(c.text, keys)))
         let turns
         try {
           const { thread } = await this.rpc.request('thread/read', { threadId: this.threadId, includeTurns: true })

@@ -143,7 +143,8 @@ test('owned Codex + real daemon + tools-only MCP: whitelist, busy steer, stop, r
     const rows = owned()
     for (const script of ['codex.mjs', 'bridge.mjs']) {
       const parents = rows.filter(row => row.pid && basename(row.script) === script).map(row => row.pid)
-      assert.ok(parents.length > 0 && rows.some(row => row.prevented === 'supervise' && parents.includes(row.parent)), `${script} 的 supervise 启动由测试接管`)
+      assert.ok(parents.length > 0)
+      assert.equal(rows.some(row => row.prevented === 'supervise' && parents.includes(row.parent)), script === 'bridge.mjs', `${script} 的 supervise 启动由测试接管`)
     }
   } catch (error) {
     console.error(read('cli_example.log').slice(-4000))
