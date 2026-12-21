@@ -21,7 +21,7 @@ const sessionFile = join(P.dir, `${cfg.appId}-agy.json`)
 const RESTART_WINDOW_MS = 30 * 60_000, RESTART_MAX = 5
 const RESTART_BASE_MS = Number(process.env.FEISHU_AGY_RESTART_BASE_MS ?? 5000)
 
-function sendAlert(text) {
+function sendAlert(text, attempts = 10) {
   const saved = existsSync(sessionFile) ? JSON.parse(readFileSync(sessionFile, 'utf8')) : {}
   const chat = cfg.statusChat || saved.lastChat
   if (!chat) {
@@ -31,7 +31,13 @@ function sendAlert(text) {
   return new Promise(done => {
     const c = connect(P.sock)
     const t = setTimeout(() => { c.destroy(); done(false) }, 10_000)
-    c.on('error', () => { clearTimeout(t); done(false) })
+    c.on('error', e => {
+      clearTimeout(t)
+      // 仅在尚未建立本地连接时重试，避免守护进程冷启动吞掉告警。
+      if (attempts && ['ENOENT','ECONNREFUSED'].includes(e.code)) {
+        setTimeout(() => done(sendAlert(text, attempts - 1)), 200)
+      } else done(false)
+    })
     c.on('connect', () => c.write(`${JSON.stringify({ t: 'call', id: 1, name: 'reply', args: { chat_id: chat, text } })}\n`))
     createInterface({ input: c }).on('error', () => {}).on('line', line => { clearTimeout(t); c.destroy(); done(!JSON.parse(line).result?.isError) })
   })
@@ -76,6 +82,7 @@ async function claim() {
         await switchConversation()
         reply({ created: true })
       } catch (error) {
+        if (error.fatalMismatch) await sendAlert('[Antigravity] ' + error.message)
         reply({ error: error.message })
       }
     }
@@ -192,19 +199,19 @@ rpc.on('disconnect', restart)
 
 const cwd = resolve(cfg.agy?.cwd ?? process.cwd())
 const attached = cfg.agy?.conversationId
-let projectId = cfg.agy?.projectId ?? ''
-if (!projectId) {
-  try {
-    projectId = await rpc.resolveProjectId(cwd)
-  } catch (e) {
-    restart(e)
+let projectId
+async function verifyWorkspace() {
+  const resolved = await rpc.resolveProjectId(cwd)
+  const expected = projectId || cfg.agy?.projectId
+  if (!resolved || (expected && resolved !== expected)) {
+    throw Object.assign(new Error(`无法确认项目归属（工作目录 ${cwd}，期望 ${expected || '已登记项目'}，实际 ${resolved || '未知'}），停止投递`), { fatalMismatch: true })
   }
+  projectId = resolved
 }
 
 function assertProjectMatch(existing) {
-  if (!projectId) return
   const actual = existing?.metadata?.projectId ?? ''
-  if (actual !== projectId) {
+  if (!projectId || !existing?.id || actual !== projectId) {
     const err = new Error(`会话 ${existing?.id} 所属项目不匹配（期望 ${projectId}，实际 ${actual || 'outside-of-project'}，工作目录 ${cwd}）。为防跨工作区串单已停止投递，请用 team-agy --new 重建或修正 agy.conversationId`)
     err.fatalMismatch = true
     throw err
@@ -212,24 +219,26 @@ function assertProjectMatch(existing) {
 }
 
 async function openConversation(conversationId) {
+  await verifyWorkspace()
   if (conversationId) {
     try {
       const existing = await rpc.getConversation(conversationId)
-      if (existing?.id) {
-        assertProjectMatch(existing)
-        return existing
-      }
+      assertProjectMatch(existing)
+      if (existing.id !== conversationId) throw Object.assign(new Error('会话标识不匹配，停止投递'), {fatalMismatch:true})
+      return existing
     } catch (e) {
-      if (e.fatalMismatch || attached) throw e
-      if (!/not_found|404/i.test(e.message)) throw e
+      if (/not_found|404/i.test(e.message)) throw Object.assign(new Error('无法确认项目归属，原会话不存在'), {fatalMismatch:true})
+      throw e
     }
   }
   const title = `飞书 · ${cfg.name ?? cfg.appId}`
-  return rpc.createConversation({
-    ...(projectId ? { projectId } : {}),
+  const created = await rpc.createConversation({
+    projectId,
     title,
     ...(cfg.agy?.model ? { model: cfg.agy.model } : {}),
   })
+  assertProjectMatch(created)
+  return created
 }
 
 let conv
@@ -242,6 +251,11 @@ try {
 
 const keepHistory = !fresh && saved.conversationId === conv.id
 session = new AgySession(rpc, conv.id, keepHistory ? saved.accepted : [], keepHistory ? saved.acceptedIds : [])
+session.verifyConversation = current => {
+  assertProjectMatch(current)
+  if (current.id !== session.conversationId) throw Object.assign(new Error('会话标识不匹配，停止投递'), { fatalMismatch: true })
+}
+session.invalidated = () => existsSync(P.stopFlag)
 session.running = isCascadeRunning(conv.state?.runState)
 session.on('accepted', () => persist())
 
@@ -290,7 +304,7 @@ function dial() {
   })
   c.on('connect', () => {
     link = c
-    send({ t: 'hello', claudePid: agyPid, bridgePid: process.pid })
+    send({ t: 'hello', confirmsStop: true, claudePid: agyPid, bridgePid: process.pid })
     if (session.running) send({ t: 'hook', event: 'UserPromptSubmit' })
     if (session.waitingApproval) send({ t: 'hook', event: 'Approval', waiting: true })
   })
@@ -300,6 +314,11 @@ function dial() {
       if (m.t === 'replaced') {
         console.log(`飞书桥被另一会话接管（claude ${m.by}），接收端退出；要切回 Antigravity 先关那个会话，再打 team-agy`)
         exit(0)
+        return
+      }
+      if (m.t === 'stop-request') {
+        const ok = await requestStop()
+        if (link === c) send({ t: 'stop-result', id: m.id, ok })
         return
       }
       if (m.t !== 'push') return
@@ -312,13 +331,14 @@ function dial() {
       if (outcome?.aborted) {
         accepting = false
         bufferedHooks = []
-        send({ t: 'hook', event: 'Stop' })
+        if (!session.running && !session.stopped) send({ t: 'hook', event: 'Stop' })
         return
       }
       const confirmation = session.deliveryHook(wasRunning)
       if (confirmation) send(confirmation)
       flushHooks()
     } catch (e) {
+      if (e.fatalMismatch) return fatal(e.message)
       if (rpc.failed) return
       console.error(`Antigravity delivery failed: ${e.message}`)
       exit(1)
@@ -333,14 +353,21 @@ function dial() {
   })
 }
 
-let lastStop = '', lastHeartbeat = 0
+let lastStop = '', lastHeartbeat = 0, stopping
+function stopStamp() {
+  try { return `${statSync(P.stopFlag).mtimeMs}:${readFileSync(P.stopFlag, 'utf8')}` } catch { return '' }
+}
+function requestStop() {
+  const stamp = stopStamp()
+  if (stamp && stamp === lastStop && stopping) return stopping
+  lastStop = stamp
+  stopping = session.interrupt().catch(e => { console.error('取消未确认', e.message); return false })
+  return stopping
+}
 timer = setInterval(() => {
-  let stop = ''
-  try { stop = `${statSync(P.stopFlag).mtimeMs}:${readFileSync(P.stopFlag, 'utf8')}` } catch {}
-  if (stop && stop !== lastStop) {
-    lastStop = stop
-    session.interrupt().catch(e => { console.error(e.message); exit(1) })
-  } else if (!stop) lastStop = ''
+  const stop = stopStamp()
+  if (stop && stop !== lastStop) requestStop()
+  else if (!stop) lastStop = ''
   if (session.running && !session.stopped && Date.now() - lastHeartbeat > 10_000) {
     lastHeartbeat = Date.now()
     session.heartbeat()

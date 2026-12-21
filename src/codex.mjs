@@ -182,6 +182,7 @@ session = new CodexSession(rpc, thread.id, keepHistory ? saved.accepted : [], ne
   threadId: thread.id,
   report: message => console.log(`Codex command cleanup: ${message}`),
 }), keepHistory ? saved.acceptedIds : [])
+session.invalidated = () => existsSync(P.stopFlag)
 readyThread = thread.id
 session.on('killed', ids => console.log(`Codex command cleanup: killed ${ids.join(' ')}`))
 session.turnId = thread.turns?.findLast(t => t.status === 'inProgress')?.id ?? null
@@ -252,7 +253,20 @@ function dial() {
       if (m.t !== 'push') return
       const previousTurn = session.turnId
       deliveries++
-      try { await session.accept(m) } finally { deliveries-- }
+      let outcome
+      try {
+        outcome = await session.accept(m)
+      } catch (error) {
+        if (error.code !== 'DELIVERY_STOPPED') throw error
+        outcome = null
+      } finally { deliveries-- }
+      if (outcome === null) {
+        // 用户作废的压缩重试不唤醒旧指令，也不让接收端因停止而退出。
+        accepting = false
+        bufferedHooks = []
+        if (!session.turnId) send({ t: 'hook', event: 'Stop' })
+        return
+      }
       if (m.meta?.chat_id && m.meta.chat_id !== lastChat) { lastChat = m.meta.chat_id; persist() }
       // RPC 接受投递后先确认，再仅为新轮次发送唤醒 hook。
       send({ t: 'ack', pushId: m.pushId })

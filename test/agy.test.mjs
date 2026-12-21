@@ -194,6 +194,7 @@ test('逐条 message_id 去重：A,B,C 已落地但未 ack，断线后收到 A,B
     const s2 = new AgySession(rpc, 'conv_existing')
     const batch2 = {
       pushId: 'p2',
+      parts: ['alpha','beta','gamma','delta'].map((content,i) => ({id:'om_'+'abcd'[i],content})),
       content: '[om_a u 10:00]\nalpha\n\n[om_b u 10:01]\nbeta\n\n[om_c u 10:02]\ngamma\n\n[om_d u 10:03]\ndelta',
       meta: { chat_id: 'oc_g', message_id: 'om_a,om_b,om_c,om_d', merged: '4' },
     }

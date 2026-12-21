@@ -235,7 +235,7 @@ export class AgyRpc extends EventEmitter {
           if (p.length > bestLen) {
             bestId = proj.id
             bestLen = p.length
-          }
+          } else if (p.length === bestLen && bestId !== proj.id) bestId = ''
         }
       }
     }

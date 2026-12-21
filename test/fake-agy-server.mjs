@@ -19,6 +19,7 @@ export async function startFakeAgyServer({
   projects = [],
   existingDeliveryKey = '',
 } = {}) {
+  const behavior = {}
   const calls = []
   const conversations = new Map()
   const subscribers = new Map() // conversationId -> Set<res>
@@ -61,7 +62,7 @@ export async function startFakeAgyServer({
   const server = createServer((req, res) => {
     const chunks = []
     req.on('data', d => chunks.push(d))
-    req.on('end', () => {
+    req.on('end', async () => {
       const isCs = req.url.startsWith('/product.v1.ConversationService/')
       const expectedHeader = isCs ? req.headers['x-antigravity-csrf-token'] : req.headers['x-codeium-csrf-token']
       if (expectedHeader !== csrfToken) {
@@ -94,6 +95,7 @@ export async function startFakeAgyServer({
       const params = raw.length ? JSON.parse(raw.toString('utf8')) : {}
       const method = req.url.split('/').at(-1)
       calls.push({ method, params })
+      if (behavior[method]) await new Promise(ok => setTimeout(ok,behavior[method]))
       const json = (obj, code = 200) => {
         res.writeHead(code, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(obj))
@@ -104,6 +106,7 @@ export async function startFakeAgyServer({
       if (method === 'CreateConversation') {
         const id = `conv_${++seq}`
         const conv = ensureConv(id, params)
+        if (behavior.wrongProject) conv.projectId = 'unexpected'
         return json({
           conversation: {
             id: conv.id,
@@ -140,6 +143,7 @@ export async function startFakeAgyServer({
       }
       if (method === 'SmartFocusConversation') return json({})
       if (method === 'CancelCascadeInvocation') {
+        if (behavior.keepRunning) return json({})
         const conv = ensureConv(params.cascadeId)
         clearTimers(conv)
         conv.runState = 'RUN_STATE_IDLE'
@@ -233,7 +237,7 @@ export async function startFakeAgyServer({
     address: `127.0.0.1:${port}`,
     port,
     csrfToken,
-    calls,
+    calls, behavior,
     conversations,
     pushStream,
     dropStreams() {

@@ -73,7 +73,7 @@ async function main() {
       child.unref()
     } finally { closeSync(fd) }
   }
-  // ???????? shared:true?????????????????????
+  // 旧桥断线后只返回 shared:true，保留原桥及线程，补起本角色的守护进程。
   const ensure = recovery(pathsForBot, process.env.FEISHU_CHANNEL_CONFIG, () => status?.shared && !status.threadId && status.daemonConnected === undefined)
   const deadline = Date.now() + 30000
   while ((!status?.threadId || status.daemonConnected === false) && Date.now() < deadline) {

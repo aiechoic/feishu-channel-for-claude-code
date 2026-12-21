@@ -32,6 +32,10 @@ export function install(ctx) {
   }
   if (rt.firstRun) writeFileSync(P.seen, '')
   const seen = new Set(words(P.seen))
+  // 入队落盘与追加 seen 之间崩溃，启动补漏不能把同一条消息再次入队。
+  for (const m of S.queue) {
+    if (!m.notice && m.message_id && !seen.has(m.message_id)) markSeen(m.message_id)
+  }
   const dmChats = new Set(words(P.dms))
   rt.me = ''
 

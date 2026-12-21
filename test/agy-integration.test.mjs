@@ -145,6 +145,45 @@ test('Antigravity receiver + real daemon + tools-only MCP: whitelist, busy NEXT_
     await until(() => read('cli_agy_ex.log').includes('审批已处理'))
     await until(() => read('cli_agy_ex.log').split('标闲：Stop').length >= 5)
 
+    // daemon 先收「停」，不论查历史是否跨过轮询周期，都不能发旧任务。
+    const callsOf = method => fakeAgy.calls.filter(c=>c.method===method)
+    const stops = () => (read('sent.txt').match(/已停，/g) ?? []).length
+    for (const ms of [240, 750]) {
+      const history = callsOf('GetCascadeTrajectorySteps').length
+      const confirmations = stops()
+      fakeAgy.behavior.GetCascadeTrajectorySteps = ms
+      add('om_block'+ms,'blocked '+ms)
+      await until(()=>callsOf('GetCascadeTrajectorySteps').length > history)
+      add('om_stop'+ms,'停')
+      await until(()=>stops()>confirmations)
+      await sleep(ms+150)
+      assert.ok(!callsOf('SendUserCascadeMessage').some(c=>JSON.stringify(c.params).includes('om_block'+ms)))
+      fakeAgy.behavior.GetCascadeTrajectorySteps = 0
+      add('om_fresh'+ms,'fresh '+ms)
+      await until(()=>callsOf('SendUserCascadeMessage').some(c=>JSON.stringify(c.params).includes('om_fresh'+ms)))
+      await until(()=>!JSON.parse(read('cli_agy_ex-state.json')).busy)
+    }
+    const confirmations = stops()
+    const cancellations = callsOf('CancelCascadeInvocation').length
+    fakeAgy.behavior.SendUserCascadeMessage = 400
+    add('om_flying','in flight')
+    await until(()=>callsOf('SendUserCascadeMessage').some(c=>JSON.stringify(c.params).includes('om_flying')))
+    add('om_flight_stop','停')
+    await sleep(140)
+    assert.equal(stops(),confirmations)
+    await until(()=>stops()>confirmations)
+    assert.equal(callsOf('CancelCascadeInvocation').length,cancellations+1)
+    fakeAgy.behavior.SendUserCascadeMessage = 0
+    fakeAgy.behavior.keepRunning = true
+    const beforeFailure = stops()
+    add('om_nocancel','cannot cancel')
+    await until(()=>callsOf('SendUserCascadeMessage').some(c=>JSON.stringify(c.params).includes('om_nocancel')))
+    add('om_refused_stop','停')
+    await until(()=>read('sent.txt').includes('未能确认会话停止'))
+    assert.equal(stops(),beforeFailure)
+    fakeAgy.behavior.keepRunning = false
+    await until(()=>!JSON.parse(read('cli_agy_ex-state.json')).busy)
+
     // 8. 接收端重启复用同一 conversationId，流断开自动重连
     await stop(receiver)
     const createCount = fakeAgy.calls.filter(c => c.method === 'CreateConversation').length
@@ -183,9 +222,8 @@ test('Antigravity receiver + real daemon + tools-only MCP: whitelist, busy NEXT_
 test('跨工作区保护与守护进程自愈：恢复会话所属 projectId 不匹配时拒绝投递并报警退出；daemon 断连后自动重拉 supervise', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'feishu-agy-guard-'))
   const folderUri = pathToFileURL(dir).href
-  const fakeAgy = await startFakeAgyServer({
-    projects: [{ id: 'proj_expected', projectResources: { resources: [{ gitFolder: { folderUri } }] } }],
-  })
+  const projects = [{ id: 'proj_expected', projectResources: { resources: [{ gitFolder: { folderUri } }] } }]
+  const fakeAgy = await startFakeAgyServer({ projects })
   // 预置一个属于 wrong_workspace 的历史会话，并写进 saved session 文件
   fakeAgy.conversations.set('conv_wrong', {
     id: 'conv_wrong',
@@ -240,12 +278,41 @@ test('跨工作区保护与守护进程自愈：恢复会话所属 projectId 不
     assert.equal(fakeAgy.calls.filter(c => c.method === 'SendUserCascadeMessage').length, 0, '0 条消息投递到错误工作区')
     assert.match(read('sent.txt'), /所属项目不匹配.*proj_expected.*wrong_workspace/)
 
+    const project = projects.pop()
+    receiver = spawn(process.execPath, [join(root,'src/agy.mjs'),cfgFile], {env,stdio:'ignore',windowsHide:true})
+    await until(() => receiver.exitCode !== null || fakeAgy.calls.some(c => c.method === 'SendUserCascadeMessage'))
+    assert.equal(fakeAgy.calls.filter(c => c.method === 'SendUserCascadeMessage').length,0,'empty project list must not leak')
+    assert.equal(receiver.exitCode,2)
+    assert.match(read('sent.txt'),/无法确认项目/)
+    projects.push(project)
+
     // 2. 清掉错误历史后启动正常 receiver，随后杀掉 daemon，验证 receiver 在断连重拨时再次拉起 supervise（次数 > 1）且 daemonConnected 反映真实断连
     rmSync(join(dir, 'cli_agy_guard-agy.json'), { force: true })
+    fakeAgy.behavior.wrongProject = true
+    receiver = spawn(process.execPath,[join(root,'src/agy.mjs'),cfgFile],{env,stdio:'ignore',windowsHide:true})
+    await until(()=>receiver.exitCode!==null)
+    assert.equal(receiver.exitCode,2)
+    assert.equal(fakeAgy.calls.filter(c=>c.method==='SendUserCascadeMessage').length,0)
+    assert.match(read('sent.txt'),/unexpected/)
+    fakeAgy.behavior.wrongProject = false
     receiver = spawn(process.execPath, [join(root, 'src/agy.mjs'), cfgFile], { env: { ...env, FEISHU_AGY_SHARED: '1' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
     await until(() => fakeAgy.calls.some(c => c.method === 'SendUserCascadeMessage'))
     const preventsBefore = owned().filter(r => r.prevented === 'supervise' && r.parent === receiver.pid).length
     assert.equal(preventsBefore, 1)
+    await until(()=>!JSON.parse(read('cli_agy_guard-state.json')).busy)
+    const previous = JSON.parse(read('cli_agy_guard-agy.json')).conversationId
+    fakeAgy.behavior.wrongProject = true
+    const refused = await new Promise((ok,fail) => {
+      const c = connect(paths(cfg).superSock + '-agy')
+      let raw = ''
+      c.on('connect',()=>c.write('N'))
+      c.on('error',fail)
+      c.on('data',d=>{raw+=d})
+      c.on('end',()=>ok(JSON.parse(raw)))
+    })
+    assert.match(refused.error,/所属项目不匹配/)
+    assert.equal(JSON.parse(read('cli_agy_guard-agy.json')).conversationId,previous)
+    assert.equal(fakeAgy.calls.filter(c=>c.method==='SendUserCascadeMessage').length,1)
 
     daemon.kill('SIGKILL')
     await new Promise(ok => daemon.once('exit', ok))

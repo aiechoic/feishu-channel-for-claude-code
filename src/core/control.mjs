@@ -23,6 +23,20 @@ export function install(ctx) {
 
   const writeStopFlag = why => writeFileSync(P.stopFlag, why)
 
+  rt.stopReceipts = new Map()
+  function confirmStop(bridge, id) {
+    return new Promise(resolve => {
+      const finish = ok => {
+        clearTimeout(timeout)
+        rt.stopReceipts.delete(id)
+        resolve(ok)
+      }
+      const timeout = setTimeout(() => finish(false), 10000)
+      rt.stopReceipts.set(id, finish)
+      bridge.sock.write(JSON.stringify({ t: 'stop-request', id }) + '\n')
+    })
+  }
+
   function doStop(chat, why, trigger) {
     const dropped = [...S.queue]
     const lost = dropped.filter(m => m.scheduleId).map(m => m.scheduleId)
@@ -43,7 +57,10 @@ export function install(ctx) {
     log(`停（${why}）：丢 ${dropped.length} 条，杀工具 ${killed}`)
     save()
     ctx.refreshCard()
-    ctx.effect('停的回执', () => send(chat, `已停，丢了 ${dropped.length} 条${lost.length ? `（含定时 ${lost.join(' ')}）` : ''}。${killed ? '当前工具进程已杀。' : ''}定时已暂停，等新指令。`))
+    const requiresConfirmation = rt.bridge?.confirmsStop && S.busy
+    const confirmation = requiresConfirmation ? confirmStop(rt.bridge, trigger) : true
+    const action = requiresConfirmation ? '移出队列' : '丢了'
+    ctx.effect('停的回执', async () => send(chat, `${await confirmation ? '已停' : '已清队列，未能确认会话停止'}，${action} ${dropped.length} 条${lost.length ? `（含定时 ${lost.join(' ')}）` : ''}。${killed ? '当前工具进程已杀。' : ''}定时已暂停，等新指令。`))
   }
 
   /** 同一个账号只能有一条有效长连接的平台：被另一处的新连接踢下线。不重连（重连会把对方踢掉，两边来回抢），

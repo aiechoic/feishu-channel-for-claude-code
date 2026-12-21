@@ -1,9 +1,8 @@
-import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { channelInput } from './codex-rpc.mjs'
-import { canDedupeById, extractDeliveredMessageIds, filterBatchRemaining, messageIdsOf } from './agy-session.mjs'
+import { deliveryKey, matchesDelivery, scopedId, canDedupeById, extractDeliveredMessageIds, filterBatchRemaining, messageIdsOf } from './delivery-key.mjs'
 
-export const deliveryKey = m => createHash('sha256').update(JSON.stringify([m.meta.chat_id, m.meta.message_id, m.content])).digest('hex')
+export { deliveryKey }
 
 /** 串行确认投递、停止屏障和生命周期转换，不依赖传输方式。 */
 export class CodexSession extends EventEmitter {
@@ -46,6 +45,8 @@ export class CodexSession extends EventEmitter {
       this.hook('UserPromptSubmit')
     } else if (method === 'turn/completed') {
       if (this.waitingApproval) { this.waitingApproval = false; this.emit('approval', false) }
+      // 完成 hook 会清除 daemon 的停止标记，先记住轮询尚未看到的停止。
+      if (this.invalidated?.()) this.stopSeq++
       this.emit('turn-finished', p.turn)
       this.turnId = null
       this.stopped = false
@@ -72,30 +73,35 @@ export class CodexSession extends EventEmitter {
   }
   accept(m) {
     const startSeq = this.stopSeq
+    const invalid = () => this.stopSeq !== startSeq || this.invalidated?.()
     this.pendingDeliveries++
     const task = this.serial.then(async () => {
       try {
         const rawKey = deliveryKey(m)
         const ids = messageIdsOf(m)
         const byId = canDedupeById(m)
-        if (this.accepted.has(rawKey) || (byId && ids.length && ids.every(id => this.acceptedIds.has(id)))) {
-          this.recordAccepted(rawKey, ids)
+        const keys = [rawKey, ...(m.retryKeys ?? [])]
+        const scoped = byId ? ids.map(id => scopedId(m,id)) : []
+        if (keys.some(k => this.accepted.has(k)) || (!m.noticeIds?.length && scoped.length && scoped.every(id => this.acceptedIds.has(id)))) {
+          this.recordAccepted(rawKey, scoped)
           return rawKey
         }
-        if (this.stopped || this.stopSeq !== startSeq) throw new Error('停止中，保留消息等待本轮结束')
+        if (invalid()) return null
+        if (this.stopped) throw Object.assign(new Error('停止中，保留消息等待本轮结束'), { code: 'DELIVERY_STOPPED' })
         let deferred = false
         for (;;) {
           // 压缩拒绝明确表示未接收；等待后重新读取轮次和历史，不能盲重发。
+          if (invalid()) return null
           if (deferred && this.stopped) { await this.waitForTurn(this.turnId); continue }
           // 通知之后轮次可能已结束，投递前重新读取当前状态。
-          const containsDelivery = t => t.items?.some(i => i.type === 'userMessage' && i.content?.some(c => c.type === 'text' && c.text.includes(`[feishu-delivery:${rawKey}]`)))
-          const seenIds = new Set(this.acceptedIds)
+          const containsDelivery = t => t.items?.some(i => i.type === 'userMessage' && i.content?.some(c => c.type === 'text' && matchesDelivery(c.text, keys)))
+          const seenIds = new Set(ids.filter(id => this.acceptedIds.has(scopedId(m,id))))
           const collectIds = turnsList => {
             for (const t of turnsList) {
               for (const i of t.items ?? []) {
                 if (i.type !== 'userMessage') continue
                 for (const c of i.content ?? []) {
-                  if (c.type === 'text') for (const id of extractDeliveredMessageIds(c.text)) seenIds.add(id)
+                  if (c.type === 'text') for (const id of extractDeliveredMessageIds(c.text,m)) seenIds.add(id)
                 }
               }
             }
@@ -116,23 +122,23 @@ export class CodexSession extends EventEmitter {
           }
           if (byId) {
             collectIds(turns)
-            for (const id of seenIds) this.acceptedIds.add(id)
           }
           if (turns.some(containsDelivery)) {
-            this.recordAccepted(rawKey, ids)
+            this.recordAccepted(rawKey, scoped)
             return rawKey
           }
           const effective = byId ? filterBatchRemaining(m, seenIds) : m
           if (!effective) {
-            this.recordAccepted(rawKey, ids)
+            this.recordAccepted(rawKey, scoped)
             return rawKey
           }
           const key = deliveryKey(effective)
           const input = channelInput(effective, key)
           const active = turns.findLast(t => t.status === 'inProgress')
-          if (this.stopped || (!deferred && this.stopSeq !== startSeq)) {
+          if (invalid()) return null
+          if (this.stopped) {
             if (deferred) { await this.waitForTurn(this.turnId); continue }
-            throw new Error('停止中，未送出')
+            throw Object.assign(new Error('停止中，未送出'), { code: 'DELIVERY_STOPPED' })
           }
           if (active) {
             this.turnId = active.id
@@ -152,8 +158,8 @@ export class CodexSession extends EventEmitter {
             const result = await this.rpc.request('turn/start', { threadId: this.threadId, input, clientUserMessageId: `feishu:${key}` })
             this.turnId = result.turn.id
           }
-          this.recordAccepted(rawKey, ids)
-          if (key !== rawKey) this.recordAccepted(key, messageIdsOf(effective))
+          this.recordAccepted(rawKey, scoped)
+          if (key !== rawKey) this.recordAccepted(key, scoped)
           return rawKey
         }
       } finally {

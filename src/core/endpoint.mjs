@@ -19,7 +19,10 @@ export function install(ctx) {
 
   function onLine(sock, line) {
     const m = JSON.parse(line)
-    if (m.t === 'hook') ctx.onHook(m)
+    if (m.t === 'stop-result') {
+      if (sock === rt.bridge?.sock) rt.stopReceipts?.get(m.id)?.(m.ok === true)
+    }
+    else if (m.t === 'hook') ctx.onHook(m)
     else if (m.t === 'ack') ctx.onAck(m.pushId)
     else if (m.t === 'hello') {
       const old = rt.bridge
@@ -28,7 +31,7 @@ export function install(ctx) {
         write(old.sock, { t: 'replaced', by: m.claudePid })
         log(`桥被接管：claude ${old.claudePid} → ${m.claudePid}`)
       }
-      rt.bridge = { sock, claudePid: m.claudePid, bridgePid: m.bridgePid }
+      rt.bridge = { sock, confirmsStop: m.confirmsStop === true, claudePid: m.claudePid, bridgePid: m.bridgePid }
       log(`桥已连上：claude ${m.claudePid}`)
       setTimeout(ctx.kickNotice, 0)
       if (S.claudePid === m.claudePid) { // 同一会话重连，忙闲沿用

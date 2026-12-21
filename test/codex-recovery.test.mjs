@@ -30,7 +30,7 @@ for (const legacy of [true, false]) test(legacy ? 'legacy bridge repaired by lau
     const original = proc.info
     proc.info = pid => pid === ${process.pid} ? {name:'codex.exe',cmd:'app-server'} : original.call(proc,pid)
     appendFileSync('owned', JSON.stringify([process.pid,basename(process.argv[1])])+'\\n')`)
-  const env = {...process.env, CODEX_HOME:cwd, FAKE:cwd, FEISHU_CODEX_SHARED:'1', FEISHU_CODEX_RESTART_BASE_MS:'150',
+  const env = {...process.env, CODEX_HOME:cwd, FAKE:cwd, FEISHU_CODEX_SHARED:'1', FEISHU_CODEX_RESTART_BASE_MS:'1800',
     FEISHU_CHANNEL_CONFIG:join(cwd,'.feishu-channel/config.json'), FEISHU_ADAPTER:join(root,'test/fake-feishu.mjs'),
     NODE_OPTIONS:'--import='+pathToFileURL(join(cwd,'owned.mjs')).href}
   const launcher = (...args) => promisify(execFile)(process.execPath,[join(root,'bin/team-codex.mjs'),...args],{cwd,env,timeout:10000})
@@ -57,20 +57,24 @@ for (const legacy of [true, false]) test(legacy ? 'legacy bridge repaired by lau
     await sleep(100)
     kill(pids('daemon.mjs')[0])
     add('backlog')
-    if(legacy) {
+    const recovery = legacy ? (async () => {
       await assert.rejects(launcher('--status'), e=>e.code===1 && e.stdout.trim()==='{"shared":true}')
       await launcher('--headless')
-    }
+    })() : null
+    await until(()=>read('accepted').includes('om_backlog'),'proxy accepted before disconnect')
+    add('new')
+    write('fire','oc_group')
+    await until(()=>read(id+'-state.json').includes('om_new'),'queued during outage')
+    assert.doesNotMatch(read('methods'),/thread\/resume/)
+    await recovery
     await until(()=>read('methods').includes('thread/resume') && read(id+'-codex.json').includes('"accepted":["'),'resume after lost response')
     await launcher()
     await launcher()
     assert.equal(read('foreground'),'original\noriginal\n')
-    add('new')
-    write('fire','oc_group')
     await until(()=>read('accepted').includes('om_new'),'new delivery')
     await sleep(500)
-    assert.equal(read('accepted').trim().split('\n').length,2)
-    assert.equal(read('accepted').match(/om_backlog/g)?.length,1)
+    const ids = read('accepted').trim().split('\n').map(line => JSON.parse(JSON.parse(line)[0].text.split('\n')[2]).message_id)
+    assert.deepEqual(ids,['om_backlog','om_new'])
     assert.equal(pids('daemon.mjs').length,2)
     assert.equal(read('methods').match(/thread\/start/g)?.length,1)
     assert.equal(JSON.parse((await launcher('--status')).stdout).threadId,'original')

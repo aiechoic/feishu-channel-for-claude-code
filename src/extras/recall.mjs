@@ -55,10 +55,19 @@ export function install(ctx) {
         || S.inflightBatch?.some(m => m.message_id === id)
       S.queue = S.queue.filter(m => m !== queued)
       if (S.inflightBatch) {
+        const keys = S.inflightBatch[0]?.keys
         S.inflightBatch = S.inflightBatch.filter(m => m.message_id !== id)
         if (!S.inflightBatch.length) S.inflightBatch = null
+        else if (keys) S.inflightBatch[0].keys = keys
       }
       delete S.reactions[id]
+      if (wasInflight && queued.external) {
+        if (rt.pushing) rt.pushing.batch = rt.pushing.batch.filter(m => m.message_id !== id)
+        save()
+        ctx.refreshCard()
+        ctx.enqueue({ notice: true, urgent: true, chat: queued.chat, content: `消息 ${id}（外部发送者）已撤回，内容作废。程序没有打断这一轮。` })
+        return
+      }
       if (wasInflight) {
         // 已推向接收端但尚未 ack（或尚在等唤醒）：可能已在接收端落地，按在途打断处理
         rt.pushing = null
@@ -77,6 +86,13 @@ export function install(ctx) {
     }
     const d = S.delivered[id]
     if (!d) return
+    if (rt.waking) {
+      rt.waking.batch = rt.waking.batch.filter(m => m.message_id !== id)
+      if (!rt.waking.batch.length) {
+        clearTimeout(rt.waking.timer)
+        rt.waking = null
+      }
+    }
     const running = S.busy && S.active.includes(id) && !d.external // 外部发送者撤回不打断这一轮
     delete S.delivered[id]
     delete S.reactions[id]
