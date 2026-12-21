@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { connect } from 'node:net'
+import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -74,7 +74,7 @@ class Rig {
 
   /** 会话处理完这一轮（Stop hook），下一批才会闲时送出 */
   idle() {
-    spawnSync(process.execPath, [join(ROOT, 'src', 'hook.mjs'), this.cfg], { input: JSON.stringify({ hook_event_name: 'Stop' }), encoding: 'utf8' })
+    spawnSync(process.execPath, [join(ROOT, 'src', 'hook.mjs'), this.cfg], { env: this.env, input: JSON.stringify({ hook_event_name: 'Stop' }), encoding: 'utf8' })
   }
 
   async stop() {
@@ -340,16 +340,27 @@ test('一个会话接两个 channel：channels-settings.json 里的 hook 两个�
   const fP = paths({ appId: 'cli_me', stateDir: dir })
   const feishu = spawn(process.execPath, [join(ROOT, 'src', 'daemon.mjs')], { env: { ...process.env, FEISHU_CHANNEL_CONFIG: fcfg, FEISHU_ADAPTER: join(HERE, 'fake-feishu.mjs'), FAKE: dir }, stdio: 'ignore' })
   const flog = () => (existsSync(fP.log) ? readFileSync(fP.log, 'utf8') : '')
+  const decoy = { appId: 'cli_decoy', appSecret: 'test', allow: ['ou_test'], stateDir: dir }
+  const decoyFile = join(dir,'decoy.json')
+  writeFileSync(decoyFile, JSON.stringify(decoy))
+  const events = []
+  const trap = createServer(c => createInterface({ input:c }).on('line', line => events.push(JSON.parse(line))))
+  const previous = process.env.FEISHU_CHANNEL_CONFIG
   try {
+    await new Promise((ok,fail) => trap.once('error',fail).listen(paths(decoy).sock,ok))
+    process.env.FEISHU_CHANNEL_CONFIG = decoyFile
     await w.start()
     await until(() => flog().includes('常驻进程启动'), '飞书常驻进程启动')
+    w.idle()
+    await until(() => w.log().includes('hook Stop'), '单通道只发企微')
+    assert.doesNotMatch(flog(), /hook Stop/)
     const { launchFiles, writeClaudeFiles } = await import('../src/claude-launch.mjs')
     writeClaudeFiles(fcfg)
     const settings = JSON.parse(readFileSync(launchFiles(fcfg).settingsFile, 'utf8'))
     // 照 Claude Code 的做法：一个事件把挂着的 hook 命令全跑一遍
     const fire = (event, extra = {}) => settings.hooks[event].flatMap(h => h.hooks).map(h => {
       const [, hook, cfg] = h.command.match(/^node "(.+?)" "(.+?)"$/)
-      return spawnSync(process.execPath, [hook, cfg], { input: JSON.stringify({ hook_event_name: event, ...extra }), encoding: 'utf8' })
+      return spawnSync(process.execPath, [hook, cfg], { env: { ...process.env, FEISHU_CHANNEL_CONFIG: cfg }, input: JSON.stringify({ hook_event_name: event, ...extra }), encoding: 'utf8' })
     })
     fire('UserPromptSubmit')
     await until(() => flog().includes('hook UserPromptSubmit') && w.log().includes('hook UserPromptSubmit'), '两边都收到 UserPromptSubmit')
@@ -361,7 +372,14 @@ test('一个会话接两个 channel：channels-settings.json 里的 hook 两个�
     assert.equal(outs[0], '', '飞书的 hook 没拦')
     assert.match(outs[1], /企业微信收到「停」/)
     assert.match(outs[1], /"permissionDecision":"deny"/)
+    await until(() => [flog(),w.log()].every(log => (log.match(/hook PreToolUse Bash/g) ?? []).length === 2),'各两次工具事件')
+    for (const log of [flog(),w.log()]) assert.equal(log.match(/hook UserPromptSubmit/g)?.length,1)
+    await sleep(100)
+    assert.deepEqual(events, [], '父进程指定的第三端点不应收到 hook')
   } finally {
+    if (previous === undefined) delete process.env.FEISHU_CHANNEL_CONFIG
+    else process.env.FEISHU_CHANNEL_CONFIG = previous
+    trap.close()
     feishu.kill('SIGKILL')
     await w.close()
     fake.close()

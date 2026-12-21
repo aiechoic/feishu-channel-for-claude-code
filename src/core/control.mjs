@@ -27,6 +27,13 @@ export function install(ctx) {
     const dropped = [...S.queue]
     const lost = dropped.filter(m => m.scheduleId).map(m => m.scheduleId)
     S.queue = []
+    S.inflightBatch = null
+    rt.pushing = null
+    if (rt.waking) {
+      clearTimeout(rt.waking.timer)
+      rt.waking.batch.filter(m => !m.notice).forEach(m => ctx.react(m.message_id, 'stopped'))
+      rt.waking = null
+    }
     dropped.filter(m => !m.notice).forEach(m => ctx.react(m.message_id, 'stopped'))
     S.active.forEach(id => ctx.react(id, 'stopped'))
     S.active = []

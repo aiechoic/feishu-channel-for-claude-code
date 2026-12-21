@@ -1,7 +1,7 @@
 // 撤回（适配器 caps.recall 有才轮询）：撤回事件 + 低频轮询兜底。排队中的撤下；正在处理的打断这一轮；已处理完的只作废。都不暂停定时。
 // 撤回事件由 listen 的 onRecall 送来，所有平台都会走 onRecall；没有撤回能力的平台只是不会收到。
 export function install(ctx) {
-  const { cfg, S, save, log, im, CAPS } = ctx
+  const { cfg, S, save, log, im, CAPS, rt } = ctx
   const RECALL_POLL_MS = (cfg.recallPollSec ?? 60) * 1000
   const RECALL_WINDOW_MS = (cfg.recallWindowSec ?? 3600) * 1000
   const RECALL_HINT_MS = (cfg.recallHintSec ?? 30) * 1000
@@ -50,8 +50,34 @@ export function install(ctx) {
     }
     const queued = S.queue.find(m => m.message_id === id)
     if (queued) {
+      const wasInflight = rt.pushing?.batch.some(m => m.message_id === id)
+        || rt.waking?.batch.some(m => m.message_id === id)
+        || S.inflightBatch?.some(m => m.message_id === id)
       S.queue = S.queue.filter(m => m !== queued)
+      if (S.inflightBatch) {
+        const keys = S.inflightBatch[0]?.keys
+        S.inflightBatch = S.inflightBatch.filter(m => m.message_id !== id)
+        if (!S.inflightBatch.length) S.inflightBatch = null
+        else if (keys) S.inflightBatch[0].keys = keys
+      }
       delete S.reactions[id]
+      if (wasInflight && queued.external) {
+        if (rt.pushing) rt.pushing.batch = rt.pushing.batch.filter(m => m.message_id !== id)
+        save()
+        ctx.refreshCard()
+        ctx.enqueue({ notice: true, urgent: true, chat: queued.chat, content: `消息 ${id}（外部发送者）已撤回，内容作废。程序没有打断这一轮。` })
+        return
+      }
+      if (wasInflight) {
+        // 已推向接收端但尚未 ack（或尚在等唤醒）：可能已在接收端落地，按在途打断处理
+        rt.pushing = null
+        const killed = ctx.interrupt(`消息 ${id} 撤回`)
+        log(`送出在途中撤回 ${id}：撤下并打断当前轮次，杀工具 ${killed}`)
+        save()
+        ctx.refreshCard()
+        ctx.effect('撤回回执', () => ctx.send(queued.chat, `消息 ${id} 已撤回，正在送达或处理它的这一轮已打断。${killed ? '当前工具进程已杀。' : ''}`))
+        return
+      }
       log(`排队中撤回 ${id}，不送`)
       save()
       ctx.refreshCard()

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+import { deliveryKey } from '../delivery-key.mjs'
 // 送达：闲时把队列里同一会话的消息合并成一条，经桥（bridge.mjs）送出，桥确认后出队。
 // 忙时发送者的消息也立刻送，Claude Code 在下一次工具调用前后带进这一轮（标成外部内容）；说明、定时和停止标记在时等闲。
 // 会话没就绪时 Claude Code 会静默丢掉通知，所以送出后等到 hook 才算唤醒，等不到退回队列重发。
@@ -44,22 +46,46 @@ export function install(ctx) {
     if (busy && existsSync(P.stopFlag)) return
     const pool = busy ? S.queue.filter(m => !m.notice || m.urgent) : S.queue
     if (!pool.length) return
-    const chat = pool[0].chat
-    const external = Boolean(pool[0].external)
-    const batch = pool.filter(m => m.chat === chat && Boolean(m.external) === external)
+    let batch
+    if (Array.isArray(S.inflightBatch) && S.inflightBatch.length) {
+      // 上次送出后尚未 ack（例如连接断开或 daemon 重启）：按队列中仍存活的原批次原样重送，不把后来到达的新消息并入同一批，保证接收端 deliveryKey 幂等去重
+      const pending = new Map(S.queue.map(m => [m.notice ? m.noticeId : m.message_id, m]))
+      batch = S.inflightBatch.map(m => pending.get(m.notice ? m.noticeId : m.message_id)).filter(Boolean)
+      if (batch.some(m => busy && m.notice && !m.urgent)) return
+      if (!batch.length) {
+        S.inflightBatch = null
+        save()
+      }
+    }
+    if (!batch?.length) {
+      const chat = pool[0].chat
+      const external = Boolean(pool[0].external)
+      batch = pool.filter(m => m.chat === chat && Boolean(m.external) === external)
+      for (const m of batch) if (m.notice) m.noticeId ??= randomUUID()
+    }
+    const chat = batch[0].chat
+    const external = Boolean(batch[0].external)
     const first = batch[0]
     const ids = batch.filter(m => !m.notice).map(m => m.message_id)
     const head = m => [m.label ?? m.message_id ?? '系统说明', m.sender_name, m.external && m.sender_id !== m.sender_name ? m.sender_id : '', m.create_time]
     const content = batch.length === 1
       ? clip(first.content)
       : batch.map(m => `[${head(m).filter(Boolean).join(' ')}]\n${clip(m.content)}`).join('\n\n')
-    rt.pushing = { batch, busy, pushId: `${Date.now()}` }
+    const noticeIds = batch.filter(m => m.notice).map(m => m.noticeId)
+    const key = deliveryKey({ meta: { chat_id: chat, message_id: ids.join(',') }, content, noticeIds })
+    // 撤回会缩小批次；旧批次若已落历史，其余成员也已送达。
+    const retryKeys = S.inflightBatch?.[0]?.keys ?? []
+    const keys = retryKeys.includes(key) ? retryKeys : [...retryKeys, key]
+    S.inflightBatch = batch.map(m => m.notice ? { notice: true, noticeId: m.noticeId } : { message_id: m.message_id })
+    S.inflightBatch[0].keys = keys
+    save()
+    rt.pushing = { batch, busy, pushId: randomUUID() }
     if (!busy) {
       rmSync(P.stopFlag, { force: true })
       ctx.setBusy('送出消息')
     }
     rt.bridge.sock.write(`${JSON.stringify({
-      t: 'push',
+      t: 'push', noticeIds, retryKeys,
       pushId: rt.pushing.pushId,
       content,
       meta: {
@@ -82,26 +108,32 @@ export function install(ctx) {
     if (rt.pushing?.pushId !== pushId) return
     const { batch, busy } = rt.pushing
     rt.pushing = null
+    S.inflightBatch = null
     const sent = new Set(batch)
     S.queue = S.queue.filter(m => !sent.has(m))
+    // 若在途推送期间已收到「停」（doStop 已清空队列并写了 stopFlag），这批在途消息算已作废：不加入 active/delivered，直接补打 stopped 表情
+    if (existsSync(P.stopFlag)) {
+      for (const m of batch) if (!m.notice) ctx.react(m.message_id, 'stopped')
+      log(`送出期间已收到停，作废在途 ${batch.length} 条`)
+      save()
+      ctx.refreshCard()
+      return
+    }
     for (const m of batch) {
       if (m.notice) continue
       S.active.push(m.message_id)
       S.delivered[m.message_id] = { chat: m.chat, at: Date.now(), ...(m.external ? { external: true } : {}) }
       ctx.react(m.message_id, 'active')
     }
-    log(`${busy ? '忙时送出' : '已送出'} ${batch.length} 条：${batch.map(m => (m.notice ? '说明' : `${m.message_id}（创建→送出 ${ago(m.createMs)}ms）`)).join(' ')}`)
     if (busy) {
       // 会话正在跑，Claude Code 在下一次工具调用前后把它带进这一轮，不用等唤醒；白名单的消息是新指令，同样恢复「停」暂停的定时
       if (batch.some(m => !m.notice && !m.external)) S.schedulesPaused = false
       else rt.plainInjected++
-      save()
-      ctx.refreshCard()
-      deliver()
-      return
     }
     save()
+    log(`${busy ? '忙时送出' : '已送出'} ${batch.length} 条：${batch.map(m => (m.notice ? '说明' : `${m.message_id}（创建→送出 ${ago(m.createMs)}ms）`)).join(' ')}`)
     ctx.refreshCard()
+    if (busy) return deliver()
     const wait = Math.min(WAKE_TIMEOUT_MS * 2 ** rt.wakeTries, WAKE_TIMEOUT_MAX_MS)
     rt.waking = { batch, timer: setTimeout(notWoken, wait) }
     rt.waking.timer.unref()

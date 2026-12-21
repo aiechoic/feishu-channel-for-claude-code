@@ -4,6 +4,7 @@ import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } f
 export function loadState(file) {
   const S = {
     queue: [], // 待送消息；notice 为常驻进程自己生成的说明
+    inflightBatch: null, // 已送出未收到 ack 的队首批次（[item, ...]）：断线或重启重试时锁定原批次，不与后来消息混批
     active: [], // 送达后正在处理的 message_id
     delivered: {}, // message_id → { chat, at }，撤回轮询用
     reactions: {}, // message_id → { kind, id }

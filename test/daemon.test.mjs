@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { CodexSession } from '../src/codex-session.mjs'
+import { CodexSession, deliveryKey } from '../src/codex-session.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
@@ -174,6 +174,106 @@ test('忙时送出中到达的消息：确认后接着送，同一会话合并',
     assert.equal(got[1].meta.message_id, 'om_2,om_3')
     assert.equal(got[1].meta.merged, '2')
     c.destroy()
+  } finally { r.close() }
+})
+
+test('外部观察消息在 ACK 前撤回不触发停止，保留当前任务', async () => {
+  const r = new Rig({observe:true,recallPollSec:0})
+  try {
+    await r.startDaemon()
+    const c = r.link = connect(r.sock)
+    const pushes = []
+    createInterface({input:c}).on('line', l => { const m=JSON.parse(l); if(m.t==='push') pushes.push(m) })
+    const send = m => c.write(JSON.stringify(m)+'\n')
+    send({t:'hello',claudePid:777776,bridgePid:1})
+    r.add(msg('om_work'))
+    await until(()=>pushes.length===1,'work')
+    send({t:'ack',pushId:pushes[0].pushId})
+    send({t:'hook',event:'UserPromptSubmit'})
+    r.add(msg('om_external','ou_other'))
+    await until(()=>pushes.length===2,'external')
+    assert.equal(pushes[1].meta.trust,'external')
+    writeFileSync(join(r.dir,'recall'),'om_external')
+    const state = () => JSON.parse(r.file('cli_me-state.json'))
+    await until(()=>state().queue.some(m=>m.notice),'recall notice')
+    assert.equal(existsSync(join(r.dir,'cli_me.stop')),false)
+    assert.deepEqual(state().active,['om_work'])
+    send({t:'ack',pushId:pushes[1].pushId})
+    await until(()=>pushes.length===3,'urgent')
+    assert.match(pushes[2].content,/外部发送者/)
+    assert.equal(state().delivered.om_external,undefined)
+    assert.deepEqual(state().active,['om_work'])
+  } finally { r.close() }
+})
+
+for (const mode of ['reconnect','restart','recall','stop']) test(mode + ' 断线重发锁定在途批次：A,B,C 已送出尚未 ack 时连接断开，期间新到 D，重连后先原样重送 A,B,C，确认后再单独送 D', async () => {
+  const r = new Rig()
+  try {
+    await r.startDaemon()
+    await until(() => r.log().includes('常驻进程启动'), '端点就绪')
+    r.add(msg('om_a'), msg('om_b'), msg('om_c'))
+    await until(() => r.file('cli_me-state.json').includes('om_c'), '离线攒齐 A,B,C')
+
+    const c1 = connect(r.sock)
+    const got1 = []
+    createInterface({ input: c1 }).on('line', l => { const m = JSON.parse(l); if (m.t === 'push') got1.push(m) })
+    c1.write(`${JSON.stringify({ t: 'hello', claudePid: 777777, bridgePid: 1 })}\n`)
+    await until(() => got1.length === 1, '首次推出 A,B,C')
+    assert.equal(got1[0].meta.message_id, 'om_a,om_b,om_c')
+
+    // 未发 ack 直接断连，断连期间到达新消息 om_d
+    c1.destroy()
+    await until(() => r.log().includes('桥断开'), '桥断开')
+    r.add(msg('om_d'))
+    await until(() => r.file('cli_me-state.json').includes('om_d'), 'D 入队')
+
+    if (mode === 'restart') {
+      const exited = new Promise(ok => r.daemon.once('exit',ok))
+      r.daemon.kill('SIGKILL')
+      await exited
+      // 模拟队列已落盘、seen 尚未追加最后一条。
+      writeFileSync(join(r.dir,'cli_me-seen.txt'), r.file('cli_me-seen.txt').replace('om_d',''))
+      await r.startDaemon()
+      await until(() => r.log().split('常驻进程启动').length >= 3,'daemon restart')
+      await until(() => r.file('cli_me-seen.txt').includes('om_d'),'restore pending IDs')
+    }
+    if (mode === 'recall') {
+      for (const id of ['om_a','om_b']) {
+        writeFileSync(join(r.dir,'recall'),id)
+        await until(() => !JSON.parse(r.file('cli_me-state.json')).queue.some(m=>m.message_id===id),'recall')
+      }
+    }
+    if (mode === 'stop') {
+      r.add(msg('om_stop','ou_ok',{content:'停'}))
+      await until(() => !JSON.parse(r.file('cli_me-state.json')).queue.length,'stop')
+      r.add(msg('om_fresh'))
+    }
+    const c2 = connect(r.sock)
+    const got2 = []
+    createInterface({ input: c2 }).on('line', l => { const m = JSON.parse(l); if (m.t === 'push') got2.push(m) })
+    c2.write(`${JSON.stringify({ t: 'hello', claudePid: 777778, bridgePid: 2 })}\n`)
+    await until(() => got2.length === 1, '重连后第一次重送')
+    if (mode === 'stop') {
+      assert.equal(got2[0].meta.message_id,'om_fresh')
+      c2.destroy()
+      return
+    }
+    assert.equal(got2[0].meta.message_id, mode === 'recall' ? 'om_c' : 'om_a,om_b,om_c')
+    if (mode === 'recall') {
+      const rpc = new EventEmitter()
+      rpc.request = async method => {
+        assert.equal(method,'thread/read')
+        const key = deliveryKey(got1[0])
+        return {thread:{turns:[{items:[{type:'userMessage',content:[{type:'text',text:'[feishu-delivery:'+key+']'}]}]}]}}
+      }
+      await new CodexSession(rpc,'thread').accept(got2[0])
+    }
+
+    c2.write(`${JSON.stringify({ t: 'ack', pushId: got2[0].pushId })}\n`)
+    r.hook('UserPromptSubmit')
+    await until(() => got2.length === 2, 'A,B,C 确认唤醒后接着送 D')
+    assert.equal(got2[1].meta.message_id, 'om_d')
+    c2.destroy()
   } finally { r.close() }
 })
 
