@@ -6,17 +6,19 @@ import { join } from 'node:path'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { HERE, paths, readConfig } from '../src/common.mjs'
+import { recovery } from '../src/codex-recovery.mjs'
 import { resolveConfig } from '../src/claude-launch.mjs'
 
-async function receiverStatus(socket, request = '') {
+async function receiverStatus(socket, request = '', polling = false) {
   const client = connect(socket)
   client.setTimeout(request === 'N' ? 65000 : 2000, () => client.destroy(new Error('receiver timeout; check team-codex --status')))
   if (request) client.once('connect', () => client.write(request))
   try {
     let reply = ''
     for await (const chunk of client) reply += chunk
-    return reply ? JSON.parse(reply) : { shared: false }
+    return reply ? JSON.parse(reply) : polling ? null : { shared: false }
   } catch (error) {
+    if (polling && ['ECONNRESET', 'EPIPE'].includes(error.code)) return null
     if (['ENOENT', 'ECONNREFUSED'].includes(error.code)) return null
     throw error
   } finally {
@@ -71,10 +73,14 @@ async function main() {
       child.unref()
     } finally { closeSync(fd) }
   }
+  // ???????? shared:true?????????????????????
+  const ensure = recovery(pathsForBot, process.env.FEISHU_CHANNEL_CONFIG, () => status?.shared && !status.threadId && status.daemonConnected === undefined)
   const deadline = Date.now() + 30000
   while ((!status?.threadId || status.daemonConnected === false) && Date.now() < deadline) {
+    if (status && !status.shared) throw new Error('Receiver replaced')
+    await ensure()
     await delay(200)
-    status = await receiverStatus(lock, freshPid ? 'I' : '')
+    status = await receiverStatus(lock, freshPid ? 'I' : '', true)
   }
   if (!status?.shared || !status.threadId || status.daemonConnected === false) throw new Error('Receiver or Feishu daemon unavailable. Inspect the bot-specific -codex.log and .log in stateDir.')
   if (freshPid && status.pid !== freshPid) throw new Error('Another receiver started concurrently; check team-codex --status')

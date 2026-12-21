@@ -9,6 +9,7 @@ import { configFile, HERE, paths, readConfig } from './common.mjs'
 import { CodexRpc } from './codex-rpc.mjs'
 import { CodexSession } from './codex-session.mjs'
 import { CodexCommands } from './codex-proc.mjs'
+import { recovery } from './codex-recovery.mjs'
 import proc from './proc.mjs'
 import { platformOf } from './platform.mjs'
 
@@ -55,7 +56,7 @@ const lockPath = P.superSock + '-codex'
 async function claim() {
   lock = createServer(socket => {
     const shared = process.env.FEISHU_CODEX_SHARED === '1'
-    const reply = extra => socket.end(JSON.stringify({ threadId: readyThread, daemonConnected: Boolean(link), shared, ...extra }))
+    const reply = extra => socket.end(JSON.stringify({ threadId: readyThread, daemonConnected: Boolean(link), feishuConnected: existsSync(P.kicked) ? false : null, shared, ...extra }))
     socket.on('error', () => {})
     // 旧启动器只连接、不写数据。新建请求用单字节 N，普通查询保持原响应格式。
     const fallback = setTimeout(() => {
@@ -103,13 +104,7 @@ function persist(threadId = session.threadId) {
   renameSync(tmp, sessionFile)
 }
 const send = m => link?.write(`${JSON.stringify(m)}\n`)
-let lastSuperviseSpawn = 0
-function ensureSupervise(force = false) {
-  const now = Date.now()
-  if (!force && now - lastSuperviseSpawn < 3000) return
-  lastSuperviseSpawn = now
-  spawn(process.execPath, [join(HERE, 'supervise.mjs')], { env: { ...process.env, FEISHU_CHANNEL_CONFIG: resolve(configFile()) }, detached: true, stdio: 'ignore', windowsHide: true }).unref()
-}
+const ensureSupervise = recovery(P, resolve(configFile()), () => !stopped && !link)
 function exit(code) {
   if (stopped) return
   stopped = true
@@ -292,6 +287,6 @@ timer = setInterval(() => {
     session.heartbeat()
   }
 }, 500)
-ensureSupervise(true)
+ensureSupervise()
 dial()
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => exit(0))
