@@ -60,10 +60,11 @@ export function stepTextOf(step) {
  * 基于 stopSeq 世代号的并发停止屏障，以及生命周期事件映射。
  */
 export class AgySession extends EventEmitter {
-  constructor(rpc, conversationId, accepted = [], acceptedIds = []) {
+  constructor(rpc, conversationId, accepted = [], acceptedIds = [], { mcpServerName = '' } = {}) {
     super()
     this.rpc = rpc
     this.conversationId = conversationId
+    this.mcpServerName = mcpServerName
     this.accepted = new Set(accepted)
     this.acceptedIds = new Set(acceptedIds)
     this.running = false
@@ -250,7 +251,7 @@ export class AgySession extends EventEmitter {
         this.emit('submitting')
         this.sending = this.rpc.sendUserMessage({
           cascadeId: this.conversationId,
-          text: agyChannelInput(effective, key),
+          text: agyChannelInput(effective, key, this.mcpServerName),
           clientMessageId: key.slice(0, 36),
           busy,
         })

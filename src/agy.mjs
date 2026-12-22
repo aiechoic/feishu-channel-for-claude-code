@@ -5,7 +5,7 @@ import { connect, createServer } from 'node:net'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { configFile, HERE, paths, readConfig } from './common.mjs'
-import { AgyRpc, discoverLanguageServer } from './agy-rpc.mjs'
+import { AgyRpc, agyMcpServerName, discoverLanguageServer } from './agy-rpc.mjs'
 import { AgySession, isCascadeRunning } from './agy-session.mjs'
 import { platformOf } from './platform.mjs'
 
@@ -250,7 +250,9 @@ try {
 }
 
 const keepHistory = !fresh && saved.conversationId === conv.id
-session = new AgySession(rpc, conv.id, keepHistory ? saved.accepted : [], keepHistory ? saved.acceptedIds : [])
+session = new AgySession(rpc, conv.id, keepHistory ? saved.accepted : [], keepHistory ? saved.acceptedIds : [], {
+  mcpServerName: agyMcpServerName(cfg),
+})
 session.verifyConversation = current => {
   assertProjectMatch(current)
   if (current.id !== session.conversationId) throw Object.assign(new Error('会话标识不匹配，停止投递'), { fatalMismatch: true })

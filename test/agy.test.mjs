@@ -35,6 +35,7 @@ test('resolveProjectId matches encoded Windows and POSIX file:// URIs', async ()
     projects: [
       { id: 'proj_parent', projectResources: { resources: [{ gitFolder: { folderUri: 'file:///c%3A/Users/zp/WebProjects' } }] } },
       { id: 'proj_leader', projectResources: { resources: [{ gitFolder: { folderUri: 'file:///c%3A/Users/zp/WebProjects/quad-leader' } }] } },
+      { id: 'proj_agy_leader', projectResources: { resources: [{ folderUri: 'file:///c%3A/Users/zp/WebProjects/agy-leader' }] } },
     ],
   })
   const rpc = new AgyRpc({ address: fake.address, csrfToken: fake.csrfToken })
@@ -43,6 +44,8 @@ test('resolveProjectId matches encoded Windows and POSIX file:// URIs', async ()
     assert.equal(normalizeFolderPath('/root/quad-workspace/', 'linux'), '/root/quad-workspace')
     const id = await rpc.resolveProjectId('C:\\Users\\zp\\WebProjects\\quad-leader\\quad', 'win32')
     assert.equal(id, 'proj_leader')
+    const plainId = await rpc.resolveProjectId('C:\\Users\\zp\\WebProjects\\agy-leader', 'win32')
+    assert.equal(plainId, 'proj_agy_leader')
   } finally {
     rpc.close()
     await fake.close()

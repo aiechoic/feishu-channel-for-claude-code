@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { HERE, paths, readConfig } from '../src/common.mjs'
 import { findWorkdirConfig, resolveConfig } from '../src/claude-launch.mjs'
-import { discoverLanguageServer } from '../src/agy-rpc.mjs'
+import { agyMcpServerName, discoverLanguageServer } from '../src/agy-rpc.mjs'
 
 async function receiverStatus(socket, request = '') {
   const client = connect(socket)
@@ -43,6 +43,7 @@ export function ensureWorkspaceMcp(cfgFile, cfg, cwd = process.cwd()) {
     try { doc = JSON.parse(readFileSync(mcpFile, 'utf8')) } catch { return null }
   }
   if (!doc.mcpServers || typeof doc.mcpServers !== 'object') doc.mcpServers = {}
+  const serverName = agyMcpServerName(cfg)
   const want = {
     command: process.execPath,
     args: [join(HERE, 'bridge.mjs')],
@@ -54,9 +55,12 @@ export function ensureWorkspaceMcp(cfgFile, cfg, cwd = process.cwd()) {
       reply: { eager: true },
     },
   }
-  if (JSON.stringify(doc.mcpServers.feishu) !== JSON.stringify(want)) {
+  const legacySame = serverName !== 'feishu'
+    && doc.mcpServers.feishu?.env?.FEISHU_CHANNEL_CONFIG === resolve(cfgFile)
+  if (legacySame) delete doc.mcpServers.feishu
+  if (legacySame || JSON.stringify(doc.mcpServers[serverName]) !== JSON.stringify(want)) {
     mkdirSync(agentsDir, { recursive: true })
-    doc.mcpServers.feishu = want
+    doc.mcpServers[serverName] = want
     writeFileSync(mcpFile, JSON.stringify(doc, null, 2) + '\n')
   }
   return mcpFile
@@ -129,6 +133,6 @@ async function main() {
   await receiverStatus(lock, 'F').catch(() => {})
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch(error => { console.error(error.message); process.exitCode = 1 })
 }

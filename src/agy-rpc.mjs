@@ -228,7 +228,7 @@ export class AgyRpc extends EventEmitter {
     let bestId = '', bestLen = -1
     for (const proj of projects) {
       for (const res of proj.projectResources?.resources ?? []) {
-        const folderUri = res.gitFolder?.folderUri || res.folder?.folderUri || res.workspaceFolder?.folderUri || ''
+        const folderUri = res.folderUri || res.gitFolder?.folderUri || res.folder?.folderUri || res.workspaceFolder?.folderUri || ''
         const p = uriToNormalizedPath(folderUri, platform)
         if (!p) continue
         if (target === p || target.startsWith(p + '/')) {
@@ -325,6 +325,13 @@ export class AgyRpc extends EventEmitter {
   }
 }
 
-export function agyChannelInput(m, key = m.pushId) {
-  return channelInput(m, key)[0].text
+export function agyMcpServerName(cfg = {}) {
+  const id = String(cfg.appId || '').replace(/[^a-zA-Z0-9_]/g, '_')
+  return id ? `feishu_${id}` : 'feishu'
+}
+
+export function agyChannelInput(m, key = m.pushId, mcpServerName = '') {
+  const base = channelInput(m, key)[0].text
+  if (!mcpServerName || mcpServerName === 'feishu') return base
+  return `${base}\n[本会话飞书 MCP server: ${mcpServerName}]`
 }

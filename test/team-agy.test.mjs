@@ -105,7 +105,9 @@ test('team-agy 连上已在跑的共享接收端：自动补写工作区 .agents
     assert.deepEqual(seen, [], '--headless 不发聚焦请求')
     const mcp = JSON.parse(readFileSync(join(t.root, '.agents', 'mcp_config.json'), 'utf8'))
     assert.equal(mcp.mcpServers.mz.serverUrl, 'https://example.com/mcp', '保留工作区已有其他 MCP 配置')
-    assert.equal(mcp.mcpServers.feishu.env.FEISHU_CODEX_TOOLS_ONLY, '1')
+    const key = `feishu_${t.cfg.appId}`
+    assert.equal(mcp.mcpServers[key].env.FEISHU_CODEX_TOOLS_ONLY, '1')
+    assert.equal(mcp.mcpServers.feishu, undefined, '不同机器人不使用易冲突的固定 feishu 键名')
 
     r = await run(t, [])
     assert.equal(r.status, 0, r.stderr)
