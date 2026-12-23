@@ -140,14 +140,35 @@ export class AgyRpc extends EventEmitter {
         : { 'x-codeium-csrf-token': this.csrfToken }),
     }
     return new Promise((resolvePromise, rejectPromise) => {
+      // 响应头已到不代表正文完整。request 和 response 可能先后报告同一次断线。
+      let settled = false
+      const finish = (err, value) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (err) rejectPromise(err)
+        else resolvePromise(value)
+      }
+      const disconnect = reason => {
+        if (settled) return
+        const error = new Error(`RPC ${reason}: ${path}; delivery uncertain`)
+        finish(error)
+        req.destroy()
+        // 交给有次数上限的恢复流程，重入 accept 时先查原会话历史。
+        this.fail(error)
+      }
       const req = httpRequest({ host: this.host, port: this.port, path, method: 'POST', headers }, res => {
+        res.on('aborted', () => disconnect('response aborted'))
+        res.on('error', err => disconnect(err.code || 'response error'))
+        res.on('close', () => disconnect('response closed early'))
         const chunks = []
         res.on('data', d => chunks.push(d))
         res.on('end', () => {
+          if (!res.complete) return disconnect('incomplete response')
           const raw = Buffer.concat(chunks).toString('utf8')
           if (res.statusCode >= 200 && res.statusCode < 300) {
-            try { resolvePromise(raw ? JSON.parse(raw) : {}) }
-            catch (e) { rejectPromise(new Error(`RPC JSON parse error (${path}): ${e.message}`)) }
+            try { finish(null, raw ? JSON.parse(raw) : {}) }
+            catch { disconnect('JSON parse error') }
             return
           }
           let msg = raw.slice(0, 400)
@@ -155,18 +176,12 @@ export class AgyRpc extends EventEmitter {
             const parsed = JSON.parse(raw)
             if (parsed?.message) msg = `${parsed.code ?? res.statusCode}: ${parsed.message}`
           } catch {}
-          rejectPromise(new Error(`HTTP ${res.statusCode} (${path}): ${msg}`))
+          finish(new Error(`HTTP ${res.statusCode} (${path}): ${msg}`))
         })
       })
-      const timer = setTimeout(() => {
-        req.destroy(new Error(`RPC timeout: ${path}; delivery uncertain`))
-      }, timeoutMs)
-      req.on('error', err => {
-        clearTimeout(timer)
-        if (['ECONNREFUSED', 'ECONNRESET', 'EPIPE'].includes(err.code)) this.fail(new Error(`Antigravity Language Server disconnected (${err.code || err.message})`))
-        rejectPromise(err)
-      })
-      req.on('close', () => clearTimeout(timer))
+      const timer = setTimeout(() => disconnect('timeout'), timeoutMs)
+      req.on('error', err => disconnect(err.code || 'request error'))
+      req.on('close', () => disconnect('request closed early'))
       req.end(payload)
     })
   }

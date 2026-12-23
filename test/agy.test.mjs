@@ -217,3 +217,52 @@ test('逐条 message_id 去重：A,B,C 已落地但未 ack，断线后收到 A,B
     await fake.close()
   }
 })
+
+for (const mode of ['truncated', 'stalled']) test('postmerge RPC ' + mode + ' response settles and disconnects once', async () => {
+  const { createServer } = await import('node:http')
+  const server = createServer((req, res) => {
+    req.resume()
+    res.writeHead(200, { 'Content-Length': 300 })
+    res.write('{"id":')
+    if (mode === 'truncated') setImmediate(() => res.destroy())
+  })
+  await new Promise(ok => server.listen(0, '127.0.0.1', ok))
+  const rpc = new AgyRpc({ address: '127.0.0.1:' + server.address().port, csrfToken: 'test' })
+  let disconnects = 0, timer
+  rpc.on('disconnect', () => disconnects++)
+  try {
+    const result = await Promise.race([
+      rpc.postJson('/partial', {}, { timeoutMs: 200 }).catch(e => e.message),
+      new Promise(ok => { timer = setTimeout(() => ok('pending'), 800) }),
+    ])
+    assert.match(result, /delivery uncertain/)
+    await new Promise(ok => setImmediate(ok))
+    assert.equal(disconnects, 1)
+    await assert.rejects(rpc.postJson('/failed'), /delivery uncertain/)
+  } finally {
+    clearTimeout(timer)
+    server.closeAllConnections()
+    server.close()
+  }
+})
+
+test('postmerge dedup key, history, whole ID batch and busy approval', async () => {
+  const m = { ...message('again'), meta: { chat_id: 'oc_example', message_id: 'om_a,om_b', merged: '2' } }
+  const fake = await startFakeAgyServer({ existingDeliveryKey: deliveryKey(m) })
+  const rpc = new AgyRpc(fake)
+  const s = new AgySession(rpc, 'conv_existing')
+  try {
+    for (const input of [m, m, { ...m, content: 'changed wrapper' }]) {
+      const result = await s.accept(input)
+      assert.equal(s.deliveryHook(false, result)?.event, 'Stop')
+      assert.equal(s.running, false)
+    }
+    s.running = true
+    s.activeTools.set(7, 'run_command')
+    s.waitingApproval = true
+    assert.equal(s.deliveryHook(true, await s.accept(m)), null)
+    assert.equal(s.activeTools.get(7), 'run_command')
+    assert.equal(s.waitingApproval, true)
+    assert.ok(!fake.calls.some(c => c.method === 'SendUserCascadeMessage'))
+  } finally { rpc.close(); await fake.close() }
+})

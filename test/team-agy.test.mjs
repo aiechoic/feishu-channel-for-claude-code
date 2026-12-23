@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { ensureWorkspaceMcp } from '../bin/team-agy.mjs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -167,4 +170,59 @@ test('install --agy：装出 team-agy（Windows 还有 team-agy.cmd），转发�
     assert.equal(res.status, 1)
     assert.deepEqual(JSON.parse(res.stdout), { online: false })
   } finally { rmSync(t.root, { recursive: true, force: true }) }
+})
+
+test('postmerge invalid workspace MCP fails closed, status read-only, migrates only own legacy server', async () => {
+  const t = setup()
+  const server = await fakeReceiver(t.lock, { conversationId: 'existing', shared: true })
+  const file = join(t.root, '.agents', 'mcp_config.json')
+  mkdirSync(dirname(file))
+  try {
+    for (const bad of ['{', '[]', 'null', '{"mcpServers":[]}', '{"mcpServers":null}', '{"mcpServers":1}']) {
+      writeFileSync(file, bad)
+      assert.equal((await run(t, ['--status'])).status, 0)
+      assert.equal(readFileSync(file, 'utf8'), bad)
+      const launch = await run(t, ['--headless'])
+      assert.equal(launch.status, 1, bad)
+      assert.match(launch.stderr, /mcp_config.json/)
+      assert.doesNotMatch(launch.stdout, /receiver conversation/)
+      assert.equal(readFileSync(file, 'utf8'), bad)
+    }
+    const other = { command: 'other' }
+    const legacy = { env: { FEISHU_CHANNEL_CONFIG: join(t.root, '.feishu-channel', 'config.json') } }
+    writeFileSync(file, JSON.stringify({ extra: 1, mcpServers: { feishu: legacy, feishu_other: other } }))
+    assert.equal((await run(t, ['--headless'])).status, 0)
+    const doc = JSON.parse(readFileSync(file))
+    assert.equal(doc.extra, 1)
+    assert.deepEqual(doc.mcpServers.feishu_other, other)
+    assert.equal(doc.mcpServers.feishu, undefined)
+    assert.equal(doc.mcpServers['feishu_' + t.cfg.appId].env.FEISHU_CHANNEL_CONFIG, legacy.env.FEISHU_CHANNEL_CONFIG)
+  } finally { server.close(); rmSync(t.root, { recursive: true, force: true }) }
+})
+
+test('postmerge MCP replacement failure or lost write keeps original and cannot report ready', () => {
+  const t = setup()
+  const file = join(t.root, '.agents', 'mcp_config.json')
+  const config = join(t.root, '.feishu-channel', 'config.json')
+  const original = '{"mcpServers":{"feishu":{"command":"another-bot"}}}'
+  const rename = fs.renameSync
+  try {
+    mkdirSync(dirname(file))
+    writeFileSync(file, original)
+    for (const fail of [true, false]) {
+      fs.renameSync = (src, dest) => {
+        assert.equal(dest, file)
+        if (fail) throw new Error('simulated rename failure')
+        // 模拟写调用返回成功，但目标内容未更新。
+      }
+      syncBuiltinESMExports()
+      assert.throws(() => ensureWorkspaceMcp(config, t.cfg, t.root), fail ? /rename failure/ : /missing or incorrect/)
+      assert.equal(readFileSync(file, 'utf8'), original)
+      assert.deepEqual(fs.readdirSync(dirname(file)), ['mcp_config.json'])
+    }
+  } finally {
+    fs.renameSync = rename
+    syncBuiltinESMExports()
+    rmSync(t.root, { recursive: true, force: true })
+  }
 })

@@ -87,7 +87,12 @@ export class AgySession extends EventEmitter {
   }
 
   /** 同轮 busy 补充不伪造新的 UserPromptSubmit，保留 daemon 内尚未配对的工具状态。 */
-  deliveryHook(wasRunning) {
+  deliveryHook(wasRunning, outcome) {
+    if (outcome?.deduplicated) {
+      // 未启动新轮次。只有空闲时才用 Stop 释放 ACK 的唤醒等待。
+      if (wasRunning || this.running || this.waitingApproval || this.activeTools.size) return null
+      return { t: 'hook', event: 'Stop' }
+    }
     return wasRunning && this.running ? null : { t: 'hook', event: 'UserPromptSubmit' }
   }
 
@@ -207,7 +212,7 @@ export class AgySession extends EventEmitter {
   }
 
   /**
-   * 投递消息。返回 { key, aborted }：
+   * 投递消息。返回 { key, aborted, deduplicated? }：
    * - aborted=true 表示投递在发起前或发起瞬间被并发「停」作废（不抛错退出进程，由调用方 ack 并保持空闲）
    */
   accept(m) {
@@ -225,17 +230,17 @@ export class AgySession extends EventEmitter {
         const scoped = byId ? ids.map(id => scopedId(m,id)) : []
         if (keys.some(k => this.accepted.has(k)) || (!m.noticeIds?.length && scoped.length && scoped.every(id => this.acceptedIds.has(id)))) {
           this.recordAccepted(rawKey, scoped)
-          return { key: rawKey, aborted: false }
+          return { key: rawKey, aborted: false, deduplicated: true }
         }
         const { hasKey, seenIds } = await this.inspectHistory(keys, byId ? ids : [], m)
         if (hasKey) {
           this.recordAccepted(rawKey, scoped)
-          return { key: rawKey, aborted: false }
+          return { key: rawKey, aborted: false, deduplicated: true }
         }
         const effective = byId ? filterBatchRemaining(m, seenIds) : m
         if (!effective) {
           this.recordAccepted(rawKey, scoped)
-          return { key: rawKey, aborted: false }
+          return { key: rawKey, aborted: false, deduplicated: true }
         }
         if (this.stopped || this.stopSeq !== startSeq) {
           return { key: rawKey, aborted: true }

@@ -119,6 +119,8 @@ test('Antigravity receiver + real daemon + tools-only MCP: whitelist, busy NEXT_
     assert.match(read('sent.txt'), /agy reply test/)
 
     // 4. 远程「停」取消当前轮次
+    const state = () => JSON.parse(read('cli_agy_ex-state.json'))
+    fakeAgy.behavior.holdTurn = true
     add('om_work', 'long work')
     await until(() => fakeAgy.calls.filter(c => c.method === 'SendUserCascadeMessage').length === countBefore + 1)
     add('om_stop', '停')
@@ -128,22 +130,55 @@ test('Antigravity receiver + real daemon + tools-only MCP: whitelist, busy NEXT_
     // 5. 撤回打断处理中的轮次
     add('om_c', 'after stop')
     await until(() => fakeAgy.calls.filter(c => c.method === 'SendUserCascadeMessage').length === countBefore + 2)
+    await until(() => state().active.includes('om_c'))
     writeFileSync(join(dir, 'recall'), 'om_c')
+    fakeAgy.behavior.holdTurn = false
+    await until(() => read('cli_agy_ex.log').includes('处理中撤回 om_c'))
     await until(() => fakeAgy.calls.filter(c => c.method === 'CancelCascadeInvocation').length >= 2)
-    await until(() => read('cli_agy_ex.log').split('标闲：Stop').length >= 3)
+    await until(() => !state().busy && !state().queue.length)
+
+    // 另一种交错：IDE 已落历史，响应仍被卡住，daemon 先撤回。
+    let release
+    const barrier = new Promise(ok => { release = ok })
+    let atReply = false
+    fakeAgy.behavior.holdTurn = true
+    fakeAgy.behavior.beforeReply = () => { atReply = true; return barrier }
+    add('om_preack', 'recall before ack')
+    await until(() => atReply)
+    assert.ok(!state().active.includes('om_preack'))
+    writeFileSync(join(dir, 'recall'), 'om_preack')
+    await until(() => read('cli_agy_ex.log').includes('送出在途中撤回 om_preack'))
+    fakeAgy.behavior.holdTurn = false
+    release()
+    await until(() => fakeAgy.calls.filter(c => c.method === 'CancelCascadeInvocation').length === 3)
+    await until(() => !state().busy && !state().queue.length)
+    console.log('撤回时序 ACK后 active → 撤回 → cancel 2；ACK前 写历史 → 撤回 → 放行响应 → cancel 3')
+
+    // 旧断言假定撤回总会增加取消次数。若轮次在查询时已自然结束，不应空取消。
+    fakeAgy.behavior.holdTurn = true
+    delete fakeAgy.behavior.beforeReply
+    add('om_finished', 'ends while cancellation checks state')
+    await until(() => state().active.includes('om_finished'))
+    fakeAgy.behavior.holdTurn = false
+    fakeAgy.behavior.finishOnRead = true
+    writeFileSync(join(dir, 'recall'), 'om_finished')
+    await until(() => read('cli_agy_ex.log').includes('处理中撤回 om_finished'))
+    await until(() => !fakeAgy.behavior.finishOnRead && !state().busy && !state().queue.length)
+    assert.equal(fakeAgy.calls.filter(c => c.method === 'CancelCascadeInvocation').length, 3)
+    console.log('撤回时序 ACK后 active → 撤回 → GetConversation 已 IDLE → 不增加取消次数')
 
     // 6. 定时唤醒
     const schedule = await client.callTool({ name: 'schedule_add', arguments: { kind: 'once', at: new Date(Date.now() + 800).toISOString(), text: 'agy scheduled wake' } })
     assert.ok(!schedule.isError)
     await until(() => fakeAgy.calls.some(c => c.method === 'SendUserCascadeMessage' && JSON.stringify(c.params).includes('agy scheduled wake')))
-    await until(() => read('cli_agy_ex.log').split('标闲：Stop').length >= 4)
+    await until(() => !state().busy && !state().queue.length)
 
     // 7. 等审批映射到状态卡片
     add('om_approval', '这步要审批')
     await until(() => read('cli_agy_ex.log').includes('等审批：'))
     await until(() => read('card.txt').includes('等审批'))
     await until(() => read('cli_agy_ex.log').includes('审批已处理'))
-    await until(() => read('cli_agy_ex.log').split('标闲：Stop').length >= 5)
+    await until(() => !state().busy && !state().queue.length)
 
     // daemon 先收「停」，不论查历史是否跨过轮询周期，都不能发旧任务。
     const callsOf = method => fakeAgy.calls.filter(c=>c.method===method)
@@ -194,6 +229,24 @@ test('Antigravity receiver + real daemon + tools-only MCP: whitelist, busy NEXT_
     fakeAgy.dropStreams()
     await until(() => (read('cli_agy_ex.log').match(/桥已连上/g) ?? []).length >= 3)
     assert.equal(JSON.parse(read('cli_agy_ex-agy-restarts.json')).length, 1)
+
+    // 模拟 IDE 已经写入历史、尚未 ACK 就断线，重连只能确认原批，不能重投。
+    const original = JSON.parse(read('cli_agy_ex-agy.json')).conversationId
+    const sends = id => callsOf('SendUserCascadeMessage').filter(c => c.params.items[0].text.includes(id))
+    const submits = () => read('cli_agy_ex.log').split('hook UserPromptSubmit').length
+    const before = submits()
+    fakeAgy.behavior.truncateNext = true
+    add('om_partial', 'saved before disconnect')
+    await until(() => sends('om_partial').length === 1)
+    await until(() => state().delivered.om_partial && !state().busy && !state().active.length)
+    assert.equal(JSON.parse(read('cli_agy_ex-agy.json')).conversationId, original)
+    assert.equal(JSON.parse(read('cli_agy_ex-agy-restarts.json')).length, 2)
+    assert.equal(submits(), before)
+    add('om_next', 'after recovery')
+    await until(() => state().delivered.om_next && !state().busy)
+    assert.equal(sends('om_partial').length, 1)
+    assert.equal(sends('om_next').length, 1)
+    assert.equal(sends('om_next')[0].params.deliveryStrategy, undefined)
 
     // 9. 被另一会话（如 Codex / Claude）接管时自动退出不互抢
     const other = connect(paths(cfg).sock)

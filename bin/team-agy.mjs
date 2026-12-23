@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { once } from 'node:events'
@@ -35,14 +36,19 @@ export function ensureWorkspaceMcp(cfgFile, cfg, cwd = process.cwd()) {
   const workspaceRoot = cfg.agy?.cwd
     ? resolve(cfg.agy.cwd)
     : (workdirCfg && resolve(workdirCfg) === resolve(cfgFile) ? dirname(dirname(resolve(cfgFile))) : null)
-  if (!workspaceRoot || !existsSync(workspaceRoot)) return null
+  if (!workspaceRoot) return null
+  if (!statSync(workspaceRoot).isDirectory()) throw new Error('Invalid Antigravity workspace: ' + workspaceRoot)
   const agentsDir = join(workspaceRoot, '.agents')
   const mcpFile = join(agentsDir, 'mcp_config.json')
-  let doc = {}
-  if (existsSync(mcpFile)) {
-    try { doc = JSON.parse(readFileSync(mcpFile, 'utf8')) } catch { return null }
-  }
-  if (!doc.mcpServers || typeof doc.mcpServers !== 'object') doc.mcpServers = {}
+  const invalid = reason => new Error(`Workspace MCP registration failed: ${mcpFile} (${reason})`)
+  const isObject = v => v !== null && typeof v === 'object' && !Array.isArray(v)
+  const original = existsSync(mcpFile) ? readFileSync(mcpFile, 'utf8') : null
+  let doc
+  try { doc = original === null ? {} : JSON.parse(original.replace(/^\uFEFF/, '')) }
+  catch { throw invalid('invalid JSON') }
+  if (!isObject(doc)) throw invalid('expected a JSON object')
+  if (!Object.hasOwn(doc, 'mcpServers')) doc.mcpServers = {}
+  if (!isObject(doc.mcpServers)) throw invalid('mcpServers must be an object')
   const serverName = agyMcpServerName(cfg)
   const want = {
     command: process.execPath,
@@ -61,8 +67,21 @@ export function ensureWorkspaceMcp(cfgFile, cfg, cwd = process.cwd()) {
   if (legacySame || JSON.stringify(doc.mcpServers[serverName]) !== JSON.stringify(want)) {
     mkdirSync(agentsDir, { recursive: true })
     doc.mcpServers[serverName] = want
-    writeFileSync(mcpFile, JSON.stringify(doc, null, 2) + '\n')
+    const tmp = mcpFile + '.' + randomUUID() + '.tmp'
+    const output = JSON.stringify(doc, null, 2) + '\n'
+    try {
+      writeFileSync(tmp, output, { flag: 'wx', mode: original === null ? 0o600 : statSync(mcpFile).mode & 0o777 })
+      if (readFileSync(tmp, 'utf8') !== output) throw invalid('incomplete write')
+      if ((existsSync(mcpFile) ? readFileSync(mcpFile, 'utf8') : null) !== original) throw invalid('configuration changed; retry')
+      renameSync(tmp, mcpFile)
+    } finally {
+      rmSync(tmp, { force: true })
+    }
   }
+  let registered
+  try { registered = JSON.parse(readFileSync(mcpFile, 'utf8').replace(/^\uFEFF/, '')).mcpServers?.[serverName] }
+  catch { throw invalid('cannot verify saved configuration') }
+  if (JSON.stringify(registered) !== JSON.stringify(want)) throw invalid('missing or incorrect ' + serverName)
   return mcpFile
 }
 

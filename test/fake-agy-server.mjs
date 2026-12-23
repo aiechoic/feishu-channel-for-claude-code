@@ -119,6 +119,12 @@ export async function startFakeAgyServer({
       if (method === 'GetConversation') {
         const conv = conversations.get(params.conversationId)
         if (!conv) return json({ code: 'not_found', message: 'conversation not found' }, 404)
+        if (behavior.finishOnRead) {
+          behavior.finishOnRead = false
+          clearTimers(conv)
+          conv.runState = 'RUN_STATE_IDLE'
+          pushStream(conv.id, { conversationId: conv.id, status: 'CASCADE_RUN_STATUS_IDLE' })
+        }
         return json({
           id: conv.id,
           metadata: { projectId: conv.projectId },
@@ -158,12 +164,24 @@ export async function startFakeAgyServer({
           status: 'CORTEX_STEP_STATUS_DONE',
           userInput: { items: [{ text }], userResponse: text, clientMessageId: params.clientMessageId ?? '' },
         })
+        if (behavior.truncateNext) {
+          behavior.truncateNext = false
+          res.writeHead(200, { 'Content-Length': 300 })
+          res.write('{"cascadeId":')
+          setImmediate(() => res.destroy())
+          return
+        }
         const wasRunning = conv.runState === 'RUN_STATE_RUNNING'
         conv.runState = 'RUN_STATE_RUNNING'
         if (!wasRunning) {
           pushStream(conv.id, { conversationId: conv.id, status: 'CASCADE_RUN_STATUS_RUNNING' })
         }
         clearTimers(conv)
+        // 测试主动控制在途响应、任务结束，避免定时自然结束抢在撤回前。
+        if (behavior.holdTurn) {
+          await behavior.beforeReply?.()
+          return json({ cascadeId: conv.id })
+        }
         const stepIdx = conv.steps.length
         conv.steps.push({ type: 'CORTEX_STEP_TYPE_RUN_COMMAND', status: 'CORTEX_STEP_STATUS_RUNNING' })
         if (text.includes('这步要审批')) {

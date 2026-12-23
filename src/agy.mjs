@@ -336,7 +336,7 @@ function dial() {
         if (!session.running && !session.stopped) send({ t: 'hook', event: 'Stop' })
         return
       }
-      const confirmation = session.deliveryHook(wasRunning)
+      const confirmation = session.deliveryHook(wasRunning, outcome)
       if (confirmation) send(confirmation)
       flushHooks()
     } catch (e) {
